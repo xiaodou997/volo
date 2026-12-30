@@ -112,21 +112,40 @@ fn notification_state_path(app: &AppHandle) -> Result<PathBuf> {
     Ok(dir.join("notification-state.json"))
 }
 
-fn load_primed(path: &Path) -> bool {
+// Lock ownership belongs to the storage operations, not to their callers.
+// In particular, the request-permission command saves and then reads status;
+// no state lock may survive either operation or be held across native calls.
+fn load_primed(path: &Path) -> Result<bool> {
+    let _guard = NOTIFICATION_STATE_LOCK
+        .lock()
+        .map_err(|_| VoloError::Other("notification state lock poisoned".to_string()))?;
     let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
+        return Ok(false);
     };
-    content
+    Ok(content
         .parse::<serde_json::Value>()
         .ok()
         .and_then(|value| value.get("primed").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 fn save_primed(path: &Path, primed: bool) -> Result<()> {
     let content = serde_json::to_string_pretty(&serde_json::json!({ "primed": primed }))?;
+    let _guard = NOTIFICATION_STATE_LOCK
+        .lock()
+        .map_err(|_| VoloError::Other("notification state lock poisoned".to_string()))?;
     std::fs::write(path, content)?;
     Ok(())
+}
+
+// The native notification has already been submitted before this function.
+// Persist the marker, release the storage lock, then refresh the status.
+fn record_primed_and_read_status<T>(
+    path: &Path,
+    read_status: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    save_primed(path, true)?;
+    read_status()
 }
 
 /// 真实通知授权状态标签。
@@ -181,10 +200,7 @@ fn notification_settings_url(_identifier: &str) -> Option<String> {
 fn current_permission_status(app: &AppHandle) -> Result<NotificationPermissionStatus> {
     let plugin_state = real_permission_state(app)?;
     let state_path = notification_state_path(app)?;
-    let _guard = NOTIFICATION_STATE_LOCK
-        .lock()
-        .map_err(|_| VoloError::Other("notification state lock poisoned".to_string()))?;
-    let primed = load_primed(&state_path);
+    let primed = load_primed(&state_path)?;
     Ok(NotificationPermissionStatus {
         plugin_state,
         primed,
@@ -231,12 +247,7 @@ pub async fn notification_request_permission(
     show_system_notification(&app, title, body)?;
 
     let state_path = notification_state_path(&app)?;
-    let _guard = NOTIFICATION_STATE_LOCK
-        .lock()
-        .map_err(|_| VoloError::Other("notification state lock poisoned".to_string()))?;
-    save_primed(&state_path, true)?;
-
-    current_permission_status(&app)
+    record_primed_and_read_status(&state_path, || current_permission_status(&app))
 }
 
 /// 打开系统通知设置面板（macOS 直达 Volo 的通知设置项）。
@@ -267,26 +278,61 @@ mod tests {
     #[test]
     fn missing_state_file_means_not_primed() {
         let path = temp_state_path("missing");
-        assert!(!load_primed(&path));
+        assert!(!load_primed(&path).unwrap());
     }
 
     #[test]
     fn corrupt_state_file_means_not_primed() {
         let path = temp_state_path("corrupt");
         std::fs::write(&path, "{ not json").unwrap();
-        assert!(!load_primed(&path));
+        assert!(!load_primed(&path).unwrap());
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn primed_state_roundtrips() {
         let path = temp_state_path("roundtrip");
-        assert!(!load_primed(&path));
+        assert!(!load_primed(&path).unwrap());
         save_primed(&path, true).unwrap();
-        assert!(load_primed(&path));
+        assert!(load_primed(&path).unwrap());
         save_primed(&path, false).unwrap();
-        assert!(!load_primed(&path));
+        assert!(!load_primed(&path).unwrap());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn priming_save_then_status_read_does_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path = temp_state_path("request-then-status");
+        let (tx, rx) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            // Same storage call sequence as notification_request_permission.
+            let result = record_primed_and_read_status(&worker_path, || load_primed(&worker_path));
+            let _ = tx.send(result);
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("permission priming must return, not reacquire its own mutex")
+            .unwrap());
+        worker.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn priming_write_error_does_not_refresh_status_and_releases_lock() {
+        let path = temp_state_path("write-error");
+        // The parent intentionally does not exist.
+        let impossible = path.join("state.json");
+        let result = record_primed_and_read_status::<()>(&impossible, || {
+            panic!("status must not be refreshed after a failed write")
+        });
+        assert!(result.is_err());
+        save_primed(&path, true).unwrap();
+        assert!(load_primed(&path).unwrap());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
