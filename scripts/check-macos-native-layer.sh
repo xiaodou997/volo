@@ -28,6 +28,11 @@ if grep -Eq 'std::process::Command|tokio::process::Command|Command::new\(' \
   fail "macOS workspace integration must use native APIs instead of helper subprocesses"
 fi
 
+if grep -Eq 'std::process::Command|tokio::process::Command|Command::new\(' \
+  src-tauri/src/platform/macos/screen.rs; then
+  fail "non-interactive screenshots must use native APIs instead of helper subprocesses"
+fi
+
 violations="$(
   find src-tauri/src -type f -name '*.rs'     ! -path 'src-tauri/src/platform/macos/*' -print0 |
     xargs -0 grep -nE       'use[[:space:]]+(objc|objc2|objc2_[a-zA-Z0-9_]*|block2)::|msg_send!|class!|sel!'       || true

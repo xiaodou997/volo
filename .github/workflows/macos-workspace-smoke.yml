@@ -6,6 +6,8 @@ on:
       - '.github/workflows/macos-workspace-smoke.yml'
       - 'src-tauri/examples/macos_workspace_smoke.rs'
       - 'src-tauri/src/platform/macos/workspace.rs'
+      - 'src-tauri/src/platform/macos/screen.rs'
+      - 'src-tauri/src/api/screen.rs'
       - 'src-tauri/src/platform/macos/mod.rs'
       - 'src-tauri/Cargo.toml'
       - 'src-tauri/Cargo.lock'
@@ -16,6 +18,8 @@ on:
       - '.github/workflows/macos-workspace-smoke.yml'
       - 'src-tauri/examples/macos_workspace_smoke.rs'
       - 'src-tauri/src/platform/macos/workspace.rs'
+      - 'src-tauri/src/platform/macos/screen.rs'
+      - 'src-tauri/src/api/screen.rs'
       - 'src-tauri/src/platform/macos/mod.rs'
       - 'src-tauri/Cargo.toml'
       - 'src-tauri/Cargo.lock'
@@ -49,3 +53,7 @@ jobs:
         env:
           RUST_BACKTRACE: '1'
         run: cargo run --all-features --example macos_workspace_smoke
+
+      - name: Test native screenshot contracts (synthetic image, no Screen Recording access)
+        working-directory: src-tauri
+        run: cargo test --locked --lib platform::macos::screen::tests
