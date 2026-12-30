@@ -118,6 +118,14 @@ pub trait WorkflowStepRunner: Send + Sync {
 pub enum WorkflowExecutionStatus {
     Completed,
     Failed,
+    /// An external side effect may have happened; do not retry this occurrence.
+    Indeterminate,
+}
+
+impl WorkflowExecutionStatus {
+    pub(crate) fn should_retry(self) -> bool {
+        matches!(self, Self::Failed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +133,7 @@ pub enum WorkflowExecutionStatus {
 pub enum WorkflowStepStatus {
     Completed,
     Failed,
+    Indeterminate,
 }
 
 /// 单个 step 的执行结果。失败 step 记录 error，成功 step 记录 output。
@@ -227,16 +236,25 @@ pub async fn execute_workflow(
                 });
             }
             Err(error) => {
+                let indeterminate = matches!(&error, VoloError::OutcomeUnknown(_));
                 let error = error.to_string();
                 steps.push(WorkflowStepExecution {
                     step_id: step.id().to_string(),
-                    status: WorkflowStepStatus::Failed,
+                    status: if indeterminate {
+                        WorkflowStepStatus::Indeterminate
+                    } else {
+                        WorkflowStepStatus::Failed
+                    },
                     output: None,
                     error: Some(error.clone()),
                 });
                 return Ok(WorkflowExecution {
                     workflow_id: workflow.id.clone(),
-                    status: WorkflowExecutionStatus::Failed,
+                    status: if indeterminate {
+                        WorkflowExecutionStatus::Indeterminate
+                    } else {
+                        WorkflowExecutionStatus::Failed
+                    },
                     steps,
                     output: None,
                     error: Some(error),
@@ -415,5 +433,58 @@ mod tests {
             seen.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec!["first", "broken"]
         );
+    }
+    #[tokio::test]
+    async fn unknown_side_effect_stops_workflow_and_disables_retry() {
+        struct UnknownRunner(Mutex<Vec<String>>);
+        impl WorkflowStepRunner for UnknownRunner {
+            fn run<'a>(
+                &'a self,
+                step: &'a WorkflowStep,
+                _: &'a WorkflowContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(step.id().to_owned());
+                    if step.id() == "notify" {
+                        Err(VoloError::OutcomeUnknown("callback timed out".into()))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                })
+            }
+        }
+
+        let runner = UnknownRunner(Mutex::new(vec![]));
+        let execution = execute_workflow(
+            &workflow(&["prepare", "notify", "never"]),
+            Value::Null,
+            &runner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.status, WorkflowExecutionStatus::Indeterminate);
+        assert_eq!(execution.steps[0].status, WorkflowStepStatus::Completed);
+        assert_eq!(execution.steps[1].status, WorkflowStepStatus::Indeterminate);
+        assert_eq!(*runner.0.lock().unwrap(), vec!["prepare", "notify"]);
+        assert!(execution.output.is_none());
+        assert!(execution.error.unwrap().contains("不要自动重试"));
+        assert!(!execution.status.should_retry());
+        assert!(!WorkflowExecutionStatus::Completed.should_retry());
+        assert!(WorkflowExecutionStatus::Failed.should_retry());
+    }
+
+    #[test]
+    fn workflow_status_wire_values_keep_legacy_and_indeterminate_distinct() {
+        for (wire, status) in [
+            ("completed", WorkflowExecutionStatus::Completed),
+            ("failed", WorkflowExecutionStatus::Failed),
+            ("indeterminate", WorkflowExecutionStatus::Indeterminate),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<WorkflowExecutionStatus>(json!(wire)).unwrap(),
+                status
+            );
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+        }
     }
 }

@@ -26,8 +26,8 @@ export interface WorkflowOption {
   name: string;
 }
 
-export type WorkflowExecutionStatus = 'completed' | 'failed';
-export type WorkflowStepStatus = 'completed' | 'failed';
+export type WorkflowExecutionStatus = 'completed' | 'failed' | 'indeterminate';
+export type WorkflowStepStatus = WorkflowExecutionStatus;
 export type WorkflowRunSource = 'manual' | 'automation';
 
 // Execution 是后端 IPC 返回的只读展示 DTO。output 对 UI 来说只需要格式化展示，
@@ -154,15 +154,23 @@ export function formatWorkflowRunDuration(durationMs: number): string {
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
+export function workflowStatusLabel(status: WorkflowExecutionStatus): string {
+  switch (status) {
+    case 'completed': return '完成';
+    case 'failed': return '失败';
+    case 'indeterminate': return '结果未知';
+  }
+}
+
 export function workflowRunFailedStep(run: WorkflowRunRecord): WorkflowRunStepRecord | null {
-  return run.steps.find((step) => step.status === 'failed') ?? null;
+  return run.steps.find((step) => step.status !== 'completed') ?? null;
 }
 
 export function workflowRunErrorText(run: WorkflowRunRecord): string {
   const failedStep = workflowRunFailedStep(run);
   if (failedStep?.error) return failedStep.error;
   if (run.error) return run.error;
-  return run.status === 'failed' ? '执行失败' : '';
+  return run.status === 'indeterminate' ? '执行结果未知，请先核实，不要自动重试' : run.status === 'failed' ? '执行失败' : '';
 }
 
 export function workflowStepLabel(workflow: WorkflowDefinition | null, stepId: string): string {

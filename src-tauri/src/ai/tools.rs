@@ -262,7 +262,9 @@ impl ToolRegistry {
                 // macOS 走 UNUserNotificationCenter 原生桥（旧 NSUserNotification
                 // 已移除）；失败会携带真实原因返回，而不是插件路径的静默 Ok。
                 crate::api::notification::show_system_notification(app, title, body)?;
-                Ok(Value::String("通知已发送".to_string()))
+                Ok(Value::String(
+                    "通知请求已提交，是否展示取决于系统通知设置".to_string(),
+                ))
             }
             "fs_write" => {
                 let path = args

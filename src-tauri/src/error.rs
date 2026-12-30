@@ -29,6 +29,11 @@ pub enum VoloError {
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    /// A side effect may have happened, but its acknowledgement was lost.
+    /// Retrying automatically can duplicate the operation.
+    #[error("结果未知，请先核实，不要自动重试: {0}")]
+    OutcomeUnknown(String),
+
     #[error("{0}")]
     Other(String),
 }

@@ -19,8 +19,7 @@ use tauri::AppHandle;
 use crate::ai::workflow::commands::{
     history::WorkflowRunContext, load_saved_workflow, run_workflow_background,
 };
-use crate::ai::workflow::WorkflowExecutionStatus;
-use crate::error::Result;
+use crate::error::{Result, VoloError};
 
 use super::storage::{
     automations_dir, claim_due_automations, schedule_retry_after_failure, DueAutomation,
@@ -124,7 +123,7 @@ async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
 
     match run_workflow_background(app.clone(), workflow, None, run_context).await {
         Ok(execution) => {
-            if execution.status == WorkflowExecutionStatus::Failed {
+            if execution.status.should_retry() {
                 schedule_retry(dir, &claim);
             }
             tracing::info!(
@@ -145,7 +144,9 @@ async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
                 "automation workflow run failed before execution completed: {}",
                 error
             );
-            schedule_retry(dir, &claim);
+            if !matches!(error, VoloError::OutcomeUnknown(_)) {
+                schedule_retry(dir, &claim);
+            }
         }
     }
 }

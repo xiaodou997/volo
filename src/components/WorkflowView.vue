@@ -12,6 +12,7 @@ import {
   workflowRunErrorText,
   workflowRunFailedStep,
   workflowStepLabel,
+  workflowStatusLabel,
   type WorkflowDefinition,
   type WorkflowExecution,
   type WorkflowOption,
@@ -293,7 +294,7 @@ onMounted(() => {
             v-if="resultMode === 'current' && execution"
             :class="['status-text', execution.status]"
           >
-            {{ execution.status === 'completed' ? 'Completed' : 'Failed' }}
+            {{ workflowStatusLabel(execution.status) }}
           </span>
           <span v-else-if="resultMode === 'history'" class="audit-hint">仅审计元数据</span>
         </div>
@@ -323,7 +324,7 @@ onMounted(() => {
                     <span>#{{ index + 1 }}</span>
                   </div>
                   <span :class="['step-status', step.status]">
-                    {{ step.status === 'completed' ? '完成' : '失败' }}
+                    {{ workflowStatusLabel(step.status) }}
                   </span>
                 </div>
 
@@ -332,8 +333,8 @@ onMounted(() => {
               </article>
             </div>
 
-            <div v-if="execution.error" class="final-card failed">
-              <span>Workflow error</span>
+            <div v-if="execution.error" :class="['final-card', execution.status]">
+              <span>{{ execution.status === 'indeterminate' ? '结果未知，请先核实' : 'Workflow error' }}</span>
               <pre>{{ execution.error }}</pre>
             </div>
             <div v-else-if="execution.output !== undefined" class="final-card completed">
@@ -377,11 +378,11 @@ onMounted(() => {
                 <span v-if="run.retryAttempt !== undefined">retry #{{ run.retryAttempt }}</span>
                 <span>{{ run.steps.length }} steps</span>
                 <span :class="['run-status', run.status]">
-                  {{ run.status === 'completed' ? '完成' : '失败' }}
+                  {{ workflowStatusLabel(run.status) }}
                 </span>
               </div>
 
-              <div v-if="run.status === 'failed'" class="run-failure">
+              <div v-if="run.status !== 'completed'" :class="['run-failure', run.status]">
                 <code>{{ workflowRunFailedStep(run)?.stepId || 'workflow' }}</code>
                 <span>{{ workflowRunErrorText(run) }}</span>
               </div>
@@ -679,6 +680,12 @@ onMounted(() => {
   color: var(--danger-color);
 }
 
+.status-text.indeterminate,
+.step-status.indeterminate,
+.run-status.indeterminate {
+  color: #d98f18;
+}
+
 .empty-state {
   flex: 1;
   display: flex;
@@ -777,6 +784,11 @@ onMounted(() => {
   background: var(--danger-color);
 }
 
+.step-dot.indeterminate,
+.run-dot.indeterminate {
+  background: #d98f18;
+}
+
 .step-heading {
   min-width: 0;
   flex: 1;
@@ -820,6 +832,10 @@ onMounted(() => {
 .error-detail,
 .final-card.failed pre {
   color: var(--danger-color);
+}
+
+.final-card.indeterminate pre {
+  color: #d98f18;
 }
 
 .final-card {
@@ -907,6 +923,12 @@ onMounted(() => {
   line-height: 1.4;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.run-failure.indeterminate,
+.run-failure.indeterminate code {
+  color: #d98f18;
+  background: color-mix(in srgb, #d98f18 10%, transparent);
 }
 
 .run-failure code {
