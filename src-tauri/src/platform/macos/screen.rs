@@ -304,4 +304,107 @@ mod tests {
         tx.try_send(Err(native_error("capture denied"))).unwrap();
         assert!(wait_for_capture(rx, Instant::now() + Duration::from_secs(1)).is_err());
     }
+
+    // Deliberately not called by CI or by any production command. This probe
+    // answers the native API scale/content question before we replace the OS
+    // drag selector. It can only run with an explicitly selected test fixture.
+    #[test]
+    #[ignore = "requires a controlled synthetic desktop fixture and explicit Screen Recording consent"]
+    fn native_region_fixture_probe() {
+        use objc2_app_kit::NSColorSpace;
+        use objc2_foundation::{NSData, NSPoint, NSRect, NSSize};
+
+        let spec = std::env::var("VOLO_REGION_PROBE")
+            .expect("set VOLO_REGION_PROBE as documented; do not capture a normal desktop");
+        let fields: Vec<&str> = spec.split(',').map(str::trim).collect();
+        assert_eq!(
+            fields.len(),
+            8,
+            "expected x,y,w,h,pixel_w,pixel_h,left,right"
+        );
+        let point = |index: usize| fields[index].parse::<f64>().expect("invalid point");
+        let (x, y, w, h) = (point(0), point(1), point(2), point(3));
+        assert!([x, y, w, h, x + w, y + h].iter().all(|v| v.is_finite()));
+        assert!(w >= 4.0 && h >= 4.0 && w <= 4096.0 && h <= 4096.0);
+        let expected = (
+            fields[4].parse::<usize>().expect("invalid pixel width"),
+            fields[5].parse::<usize>().expect("invalid pixel height"),
+        );
+        assert!((4..=8192).contains(&expected.0) && (4..=8192).contains(&expected.1));
+        let color = |index: usize| match fields[index] {
+            "red" => [1.0, 0.0, 0.0],
+            "blue" => [0.0, 0.0, 1.0],
+            _ => panic!("fixture must use red or blue"),
+        };
+        let left = color(6);
+        let right = color(7);
+        assert!(
+            CGPreflightScreenCaptureAccess(),
+            "Screen Recording must already be authorized for the test process; no prompt or fallback"
+        );
+        let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let (tx, rx) = mpsc::sync_channel(1);
+        autoreleasepool(|_| {
+            catch_native(|| {
+                let callback: RcBlock<dyn Fn(*mut CGImage, *mut NSError)> =
+                    RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        let result = autoreleasepool(|_| {
+                            catch_native(|| {
+                                if let Some(message) = error_message(error) {
+                                    return Err(native_error(message));
+                                }
+                                // SAFETY: CGImage lives for this callback.
+                                let image = unsafe { image.as_ref() }
+                                    .ok_or_else(|| native_error("Region returned no image"))?;
+                                encode_png(image, expected)
+                            })
+                        });
+                        let _ = tx.try_send(result);
+                    });
+                // SAFETY: rect is a finite, explicitly chosen global point
+                // rectangle. The API copies the async completion handler.
+                unsafe {
+                    SCScreenshotManager::captureImageInRect_completionHandler(rect, Some(&callback))
+                };
+                Ok(())
+            })
+        })
+        .unwrap();
+        let uri = wait_for_capture(rx, deadline).expect("region capture failed");
+        // No file, clipboard, artifact or actual pixel values in logs.
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(uri.strip_prefix(PNG_PREFIX).unwrap())
+            .unwrap();
+        autoreleasepool(|_| {
+            let bitmap = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
+            assert_eq!(
+                (bitmap.pixelsWide(), bitmap.pixelsHigh()),
+                (expected.0 as isize, expected.1 as isize)
+            );
+            // Fixtures are solid colors on the left/right halves; sample well
+            // away from seams and window edges. Test both vertical rows.
+            let space = NSColorSpace::sRGBColorSpace();
+            for (column, wanted) in [(expected.0 / 4, left), (3 * expected.0 / 4, right)] {
+                for row in [expected.1 / 4, 3 * expected.1 / 4] {
+                    let c = bitmap
+                        .colorAtX_y(column as isize, row as isize)
+                        .and_then(|c| c.colorUsingColorSpace(&space))
+                        .expect("fixture pixel unavailable");
+                    let matches = [c.redComponent(), c.greenComponent(), c.blueComponent()]
+                        .iter()
+                        .zip(wanted)
+                        .all(|(a, b)| (*a - b).abs() <= 0.15);
+                    assert!(matches, "fixture content mismatch");
+                }
+            }
+        });
+        println!(
+            "region fixture passed: {}x{} pixels, 4 color checks",
+            expected.0, expected.1
+        );
+    }
 }

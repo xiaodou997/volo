@@ -79,6 +79,56 @@ on signed macOS 26+ (Retina, non-Retina, multiple displays, permission denied
 and granted, cancel). Measure capture latency and memory before claiming
 performance improvements.
 
+### Region API experiment (not a replacement for the selector)
+
+Apple's [display-space rectangle API](https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager/captureimage(in:completionhandler:))
+takes a global rectangle in screen **points**, including multi-display
+rectangles, and returns one CGImage. It does not provide user selection UI.
+Before implementing a custom multi-display AppKit overlay, determine the
+actual output size and content from this API on the supported hardware.
+A test-only probe uses the existing PNG encoder and deadline; routine CI
+compiles the probe but does **not** run it or request Screen Recording.
+
+Run only on a developer-controlled test desktop, after explicitly granting
+Screen Recording to the test process. Do not enable this in CI or on an
+ordinary desktop with personal content. Put solid sRGB red and blue
+fixture backgrounds (for example, two full-screen HTML pages) on the
+intended displays, with no menu, cursor, window overlaps, or other
+content in the test rectangles. Choose the rectangle in Quartz global
+screen points, not physical pixels or AppKit bottom-up coordinates.
+
+```bash
+cd src-tauri
+# Example only: a 200x100 point rectangle inside a 2x red fixture.
+# Replace these coordinates and expected pixel dimensions for your display.
+VOLO_REGION_PROBE=100,100,200,100,400,200,red,red \
+  cargo test --locked --lib platform::macos::screen::tests::native_region_fixture_probe -- --ignored --nocapture
+```
+
+The probe checks returned/decoded dimensions and four interior RGB samples
+with tolerance; it does not write a screenshot, touch the clipboard, print
+actual pixel values, or upload an artifact. It fails on denied permission,
+missing/late image, different dimensions or wrong fixture content. It
+cannot prompt or fall back. Use the reported actual dimensions on mismatch
+to document observed scale; do not declare scale parity merely by changing
+the expected value. Compare with the prior OS selector on the same displays.
+
+| Case | Fixture / observation |
+| --- | --- |
+| Primary Retina, then secondary non-Retina | Known same-color rectangle; record point size and old/new pixel dimensions |
+| Horizontally adjacent screens of different scales | Red left and blue right; same-sized portions either side of seam; verify both colors, record output dimensions |
+| Display left of or above the primary | Negative x or y in Quartz space; fixture color verifies the correct monitor |
+| Swap primary display | Verify content identity, not just image size |
+| Disconnected display, cancellation, too-small drag | Future selector must cancel without capture; no implicit fallback/full-screen capture |
+| Overlay/cursor and multiple requests | Future selector must disappear before capture; no stale overlay or mixed frames; one selection at a time |
+
+The first four cases can supply data for choosing the native rendering
+and coordinate conversion policy. The remaining cases concern real
+interactive selection and cannot be certified by this probe. The test
+process's permission is separate from authorization of the signed Volo
+app; the latter remains a release acceptance gate. No physical result
+is asserted until the fixture is actually run.
+
 ## Source of truth
 
 The minimum OS lives in:
