@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- macOS 非交互截图切换 ScreenCaptureKit（#55 第一部分）：按主显示器原生像素尺寸捕获单帧并在内存编码 PNG，移除整屏截图临时文件与外部进程；后台权限只预检，前台可申请系统授权；异步回调有截止时间。交互框选暂保留旧实现，等待独立验收。
 - macOS workspace 路径原生化：应用图标改由 `NSWorkspace.iconForFile` + `NSImage` 原生 64×64 重采样 + `NSBitmapImageRep` 生成 PNG data URI，Finder reveal 改用 `activateFileViewerSelectingURLs`；移除 `sips` / `open -R` helper subprocess，并新增 macOS 26 workspace smoke 与防回退 guard
 - macOS 原生层统一到 `platform/macos/` + objc2：Dock 图标 AppKit 调用从 `core/config.rs` 收口到 `platform/macos/app.rs`，UNUserNotificationCenter 从 API 层迁到 `platform/macos/notification.rs`；移除旧 `objc = "0.2"` 直接依赖并新增 native-layer CI guard，禁止 Objective-C framework bindings 再散落回 core/api
 - macOS 正式发布链改为本地 fail-closed 的 Developer ID + notarization：Apple 证书私钥保留在开发者 Mac Keychain，App Store Connect `.p8` 保留在仓库外；新增 `release:mac:preflight / release:mac / release:mac:verify`，本地强制验证 `codesign`、stapled ticket、Gatekeeper 以及 DMG 内的 Volo.app。GitHub Actions 暂不持有 Apple 凭据、也不构建正式 macOS DMG；README 不再推荐 `xattr -cr`

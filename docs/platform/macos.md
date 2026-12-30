@@ -32,6 +32,7 @@ macOS framework bindings are centralized under:
 src-tauri/src/platform/macos/
 ├── app.rs           # AppKit / NSApplication / NSImage
 ├── notification.rs  # UserNotifications
+├── screen.rs        # ScreenCaptureKit primary-display single-frame capture
 ├── workspace.rs     # NSWorkspace / NSBitmapImageRep; no helper subprocesses
 └── mod.rs
 ```
@@ -50,6 +51,33 @@ Higher-level `api/` and `core/` modules must call this layer instead of importin
 - the native-layer guard rejects any `Command::new(...)` regression in this module.
 
 A dedicated `macos_workspace_smoke` runs on the macOS 26 arm64 runner and verifies that a real system `.app` icon is returned as a valid 64×64 PNG data URI.
+
+## Native screenshot integration (first part of #55)
+
+The existing non-interactive single-image PNG data URI uses ScreenCaptureKit.
+The primary display is selected by its system display ID, and the capture
+configuration uses its logical dimensions and backing scale. The captured
+pixel dimensions are checked before encoding PNG in memory. No stream is
+kept alive, no capture file is written, and the clipboard is untouched.
+
+Foreground requests may request Screen Recording authorization after Volo's
+own permission check; headless requests only preflight system authorization,
+and cannot display a prompt. Display lookup and capture share a ten-second
+callback deadline (not including an explicit foreground permission request).
+System errors, absence of an image, mismatched dimensions and timeout are
+failures, never successful empty images.
+
+The interactive region selection still deliberately uses the existing OS
+selector until a native replacement preserves real drag/cancel and
+multi-display behavior. It is not exposed to headless execution. Test
+coverage includes synthetic image encoding, Retina/nominal dimensions and
+callback failures; it does not imply real Screen Recording permission or
+physical-monitor capture was tested. Before replacing the region selector or
+freezing #55, verify primary display selection, PNG dimensions and visual
+content against the prior release using controlled synthetic desktop content
+on signed macOS 26+ (Retina, non-Retina, multiple displays, permission denied
+and granted, cancel). Measure capture latency and memory before claiming
+performance improvements.
 
 ## Source of truth
 

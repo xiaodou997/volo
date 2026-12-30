@@ -9,36 +9,12 @@ use crate::plugin::manager::PluginState;
 #[cfg(target_os = "macos")]
 use base64::Engine;
 
-/// 非交互整屏截图 primitive。
-///
-/// 直接写入独立临时文件，不经过系统剪贴板，避免 screen.capture 隐式产生
-/// clipboard.read / clipboard.write 副作用。可安全复用于前台命令和后台 Headless Tool。
+/// 非交互整屏截图 primitive，后台只检查系统权限，不弹出授权提示。
+/// 截图结果保持 PNG data URI，不经过临时文件或系统剪贴板。
 pub(crate) fn capture_screen_image() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
-        let temp_file =
-            std::env::temp_dir().join(format!("volo_capture_{}.png", uuid::Uuid::new_v4()));
-
-        let result = (|| -> Result<String> {
-            let output = std::process::Command::new("screencapture")
-                .arg("-x")
-                .arg(&temp_file)
-                .output()
-                .map_err(|error| {
-                    VoloError::Other(format!("Failed to capture screen: {}", error))
-                })?;
-
-            if !output.status.success() {
-                return Err(VoloError::Other("Screen capture failed".to_string()));
-            }
-
-            let image_data = std::fs::read(&temp_file)?;
-            let base64 = base64::engine::general_purpose::STANDARD.encode(image_data);
-            Ok(format!("data:image/png;base64,{}", base64))
-        })();
-
-        let _ = std::fs::remove_file(&temp_file);
-        result
+        crate::platform::macos::screen::capture_primary(false)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -67,7 +43,19 @@ pub async fn screen_capture(
     )
     .await?;
 
-    capture_screen_image()
+    // ScreenCaptureKit uses asynchronous system callbacks. Keep the waiting
+    // worker off the Tauri async executor; only an interactive command may
+    // request the OS Screen Recording permission.
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(|| crate::platform::macos::screen::capture_primary(true))
+            .await
+            .map_err(|error| VoloError::Other(format!("Screen capture worker failed: {error}")))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        capture_screen_image()
+    }
 }
 
 /// 截取选定区域。

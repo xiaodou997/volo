@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod notification;
+pub(crate) mod screen;
 mod workspace;
 
 pub use workspace::{get_app_icon, show_in_finder};
