@@ -27,8 +27,8 @@ use objc2_user_notifications::{
 
 use crate::error::{Result, VoloError};
 
-/// 等待系统回调的最长时间。UNC 回调由系统 RunLoop 驱动，正常在毫秒级完成；
-/// 超时按"已提交"处理，避免后台线程被无限挂住。
+/// 等待系统回调的最长时间。对于已发起的通知提交，回调缺失是结果未知，
+/// 不是成功，也不是可以无条件重试的失败。
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn ns_error_message(err: *mut NSError) -> Option<String> {
@@ -66,7 +66,7 @@ pub fn authorization_status() -> Result<&'static str> {
             let status = unsafe { settings.as_ref() }.authorizationStatus();
             let _ = tx.send(status);
         });
-    center.getNotificationSettingsWithCompletionHandler(&block);
+    catch_objc(|| center.getNotificationSettingsWithCompletionHandler(&block))?;
     let status = rx
         .recv_timeout(CALLBACK_TIMEOUT)
         .map_err(|_| VoloError::Other("读取 macOS 通知授权状态超时".to_string()))?;
@@ -114,7 +114,8 @@ fn ensure_authorized() -> Result<()> {
     }
 }
 
-/// 发送一条立即展示的系统通知。真实错误（未签名/未授权/参数拒绝）会返回 Err。
+/// 提交通知请求；只有系统回调确认成功才返回 Ok（不保证通知可见）。
+/// 回调超时/断开时状态未知，调用方不得自动重试。
 pub fn send(title: &str, body: &str) -> Result<()> {
     ensure_authorized()?;
 
@@ -130,15 +131,29 @@ pub fn send(title: &str, body: &str) -> Result<()> {
         None,
     );
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
     let block: RcBlock<dyn Fn(*mut NSError)> = RcBlock::new(move |err: *mut NSError| {
-        let _ = tx.send(ns_error_message(err));
+        let _ = tx.try_send(ns_error_message(err));
     });
-    center_add_request(&center, &request, &block)?;
-    match rx.recv_timeout(CALLBACK_TIMEOUT) {
-        // None = 无错误 = 已提交；超时视为已提交（系统异步完成投递）。
-        Ok(None) | Err(_) => Ok(()),
+    // The call may have reached the OS before an exception; conservatively
+    // classify an exception during submission (not authorization) as unknown.
+    center_add_request(&center, &request, &block)
+        .map_err(|error| VoloError::OutcomeUnknown(format!("macOS 通知提交异常: {error}")))?;
+    finish_submission(rx.recv_timeout(CALLBACK_TIMEOUT))
+}
+
+fn finish_submission(
+    result: std::result::Result<Option<String>, mpsc::RecvTimeoutError>,
+) -> Result<()> {
+    match result {
+        Ok(None) => Ok(()),
         Ok(Some(message)) => Err(VoloError::Other(format!("macOS 通知投递失败: {message}"))),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(VoloError::OutcomeUnknown("macOS 通知提交回调超时".into()))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(VoloError::OutcomeUnknown("macOS 通知提交回调断开".into()))
+        }
     }
 }
 
@@ -164,6 +179,33 @@ mod tests {
         assert_eq!(UNAuthorizationStatus::Authorized.0, 2);
         assert_eq!(UNAuthorizationStatus::Provisional.0, 3);
         assert_eq!(UNAuthorizationStatus::Ephemeral.0, 4);
+    }
+
+    #[test]
+    fn only_a_successful_system_callback_confirms_submission() {
+        assert!(finish_submission(Ok(None)).is_ok());
+        assert!(matches!(
+            finish_submission(Ok(Some("rejected".into()))),
+            Err(VoloError::Other(_))
+        ));
+        assert!(matches!(
+            finish_submission(Err(mpsc::RecvTimeoutError::Timeout)),
+            Err(VoloError::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            finish_submission(Err(mpsc::RecvTimeoutError::Disconnected)),
+            Err(VoloError::OutcomeUnknown(_))
+        ));
+    }
+
+    #[test]
+    fn late_callback_does_not_turn_unknown_into_success() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let result = finish_submission(rx.recv_timeout(Duration::ZERO));
+        assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
+        drop(rx);
+        // A late OS callback cannot block or change the returned outcome.
+        assert!(tx.try_send(None).is_err());
     }
 
     /// 引导/投递的超时阈值必须短于后台 Workflow 对单步的时间预算，

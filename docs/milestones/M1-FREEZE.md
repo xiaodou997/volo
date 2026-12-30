@@ -143,3 +143,20 @@ When investigating future regressions, compare against commit:
 ```
 
 Changes after that commit belong to M2 or later unless this document is explicitly amended.
+
+
+## Follow-up: notification acknowledgement uncertainty
+
+A notification submission acknowledgement is not proof of a visible
+notification. If the OS callback is missing or submission raises an exception,
+the result is indeterminate; it must not be treated as a confirmed success or
+an ordinary retryable failure. The sequential Workflow stops, records the
+indeterminate step/run without output, and Automation does not retry that
+occurrence. Headless tools retain the typed error at the Rust boundary even
+when plugin JavaScript catches a rejection, and further host calls in that
+invocation are blocked. The built-in agent loop similarly stops on the typed
+error and supplies skipped tool results for any remaining calls in the same
+batch. This does not claim durable occurrence recovery or exactly-once
+external side effects (M2); a user can still decide to act after verifying the
+external outcome. Actual signed macOS delivery/authorization remains a
+separate acceptance test.

@@ -77,7 +77,7 @@ async function requestNotifyPermission() {
     notifyStatus.value = await invoke<NotificationPermissionStatus>(
       'notification_request_permission',
     );
-    notifyMessage.value = '已发送测试通知，请看屏幕右上角。';
+    notifyMessage.value = '已提交测试通知，请查看系统通知（是否展示取决于系统设置）。';
   } catch (value) {
     notifyMessage.value = errorText(value);
   } finally {

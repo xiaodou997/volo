@@ -11,6 +11,8 @@
 //! permission path used by BackgroundToolExecutor. Medium/high-risk APIs require a Workflow-scoped
 //! Always grant before unattended execution; unsupported host APIs still fail fast.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -229,7 +231,7 @@ const HEADLESS_SHIM: &str = r#"
 "#;
 
 pub(crate) trait HeadlessHost: Send + Sync {
-    fn call_envelope(&self, method: String, args_json: String) -> String;
+    fn call(&self, method: &str, args: Value) -> Result<Value>;
 }
 
 pub(crate) fn authorize_headless_host(
@@ -453,37 +455,43 @@ impl HeadlessPluginHost {
             ))),
         }
     }
-
-    fn call_envelope(&self, method: String, args_json: String) -> String {
-        let result = serde_json::from_str::<Value>(&args_json)
-            .map_err(VoloError::from)
-            .and_then(|args| self.call(&method, args));
-
-        match result {
-            Ok(data) => serde_json::to_string(&json!({
-                "ok": true,
-                "data": data
-            }))
-            .unwrap_or_else(|error| {
-                format!(
-                    "{{\"ok\":false,\"error\":\"serialize host response failed: {}\"}}",
-                    error
-                )
-            }),
-            Err(error) => serde_json::to_string(&json!({
-                "ok": false,
-                "error": error.to_string()
-            }))
-            .unwrap_or_else(|_| {
-                "{\"ok\":false,\"error\":\"headless host call failed\"}".to_string()
-            }),
-        }
-    }
 }
 
 impl HeadlessHost for HeadlessPluginHost {
-    fn call_envelope(&self, method: String, args_json: String) -> String {
-        HeadlessPluginHost::call_envelope(self, method, args_json)
+    fn call(&self, method: &str, args: Value) -> Result<Value> {
+        HeadlessPluginHost::call(self, method, args)
+    }
+}
+
+// Keep typed host results in Rust until the JS boundary. After a side
+// effect becomes indeterminate, remember it for this invocation and block
+// further host calls, even if JS catches the rejection or returns success.
+fn invoke_host(
+    host: Option<&dyn HeadlessHost>,
+    indeterminate: &RefCell<Option<String>>,
+    method: &str,
+    args_json: &str,
+) -> String {
+    let result = if let Some(message) = indeterminate.borrow().as_ref() {
+        Err(VoloError::OutcomeUnknown(message.clone()))
+    } else {
+        serde_json::from_str::<Value>(args_json)
+            .map_err(VoloError::from)
+            .and_then(|args| {
+                host.ok_or_else(|| {
+                    VoloError::Other(format!(
+                        "headless plugin host API is unavailable in pure runtime: {method}"
+                    ))
+                })?
+                .call(method, args)
+            })
+    };
+    if let Err(VoloError::OutcomeUnknown(message)) = &result {
+        *indeterminate.borrow_mut() = Some(message.clone());
+    }
+    match result {
+        Ok(data) => json!({ "ok": true, "data": data }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error.to_string() }).to_string(),
     }
 }
 
@@ -509,41 +517,33 @@ fn execute_source_sync(
         .map_err(|error| js_error("create headless QuickJS context", error))?;
     let input_json = serde_json::to_string(&args)?;
 
-    let envelope_json = context
-        .with(|ctx| -> rquickjs::Result<String> {
-            let uuid_fn = Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())?
-                .with_name("randomUUID")?;
-            ctx.globals().set("__voloRandomUuid", uuid_fn)?;
+    let indeterminate = Rc::new(RefCell::new(None));
+    let host_indeterminate = Rc::clone(&indeterminate);
+    let envelope_result = context.with(|ctx| -> rquickjs::Result<String> {
+        let uuid_fn = Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())?
+            .with_name("randomUUID")?;
+        ctx.globals().set("__voloRandomUuid", uuid_fn)?;
 
-            let host_fn =
-                Function::new(
-                    ctx.clone(),
-                    move |method: String, args_json: String| match &host {
-                        Some(host) => host.call_envelope(method, args_json),
-                        None => serde_json::to_string(&json!({
-                            "ok": false,
-                            "error": format!(
-                                "headless plugin host API is unavailable in pure runtime: {}",
-                                method
-                            )
-                        }))
-                        .unwrap_or_else(|_| {
-                            "{\"ok\":false,\"error\":\"headless host API unavailable\"}".to_string()
-                        }),
-                    },
-                )?
-                .with_name("hostCall")?;
-            ctx.globals().set("__voloHostCall", host_fn)?;
+        let host_fn = Function::new(ctx.clone(), move |method: String, args_json: String| {
+            invoke_host(host.as_deref(), &host_indeterminate, &method, &args_json)
+        })?
+        .with_name("hostCall")?;
+        ctx.globals().set("__voloHostCall", host_fn)?;
 
-            ctx.eval::<(), _>(HEADLESS_SHIM)?;
-            ctx.eval::<(), _>(source)?;
+        ctx.eval::<(), _>(HEADLESS_SHIM)?;
+        ctx.eval::<(), _>(source)?;
 
-            let invoke: Function = ctx.globals().get("__voloInvoke")?;
-            let promise: Promise = invoke.call((input_json,))?;
-            promise.finish::<String>()
-        })
-        .map_err(|error| js_error("execute headless plugin tool", error))?;
-
+        let invoke: Function = ctx.globals().get("__voloInvoke")?;
+        let promise: Promise = invoke.call((input_json,))?;
+        promise.finish::<String>()
+    });
+    // This latch is independent of the JS result (including caught failures,
+    // a malformed response or a rejected promise).
+    if let Some(message) = indeterminate.borrow_mut().take() {
+        return Err(VoloError::OutcomeUnknown(message));
+    }
+    let envelope_json =
+        envelope_result.map_err(|error| js_error("execute headless plugin tool", error))?;
     let envelope: Value = serde_json::from_str(&envelope_json)?;
     if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(envelope.get("data").cloned().unwrap_or(Value::Null));
@@ -785,5 +785,61 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("execute headless plugin tool"));
+    }
+    #[tokio::test]
+    async fn unknown_host_outcome_survives_js_catch_and_blocks_repeated_host_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UnknownHost(AtomicUsize);
+        impl HeadlessHost for UnknownHost {
+            fn call(&self, method: &str, _: Value) -> Result<Value> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(method, "notification.show");
+                Err(VoloError::OutcomeUnknown(
+                    "lost notification callback".into(),
+                ))
+            }
+        }
+        let host = Arc::new(UnknownHost(AtomicUsize::new(0)));
+        let source = r#"
+            rubick.tool.onInvoke(async function () {
+              try { await rubick.notification.show("first"); } catch (_) {}
+              try { await rubick.notification.show("retry"); } catch (_) {}
+              try { await rubick.clipboard.writeText("never"); } catch (_) {}
+              return { success: true };
+            });
+        "#;
+        let result =
+            execute_source_with_test_host(source, json!({}), Duration::from_secs(1), host.clone())
+                .await;
+        assert!(
+            matches!(result, Err(VoloError::OutcomeUnknown(message)) if message == "lost notification callback")
+        );
+        assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_host_failure_remains_catchable() {
+        struct DeniedHost;
+        impl HeadlessHost for DeniedHost {
+            fn call(&self, _: &str, _: Value) -> Result<Value> {
+                Err(VoloError::PermissionDenied("denied".into()))
+            }
+        }
+        let source = r#"
+            rubick.tool.onInvoke(async function () {
+              try { await rubick.notification.show("test"); } catch (_) { return "handled"; }
+              return "unexpected";
+            });
+        "#;
+        let result = execute_source_with_test_host(
+            source,
+            json!({}),
+            Duration::from_secs(1),
+            Arc::new(DeniedHost),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!("handled"));
     }
 }

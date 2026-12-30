@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::ai::llm::{ChatBackend, Message};
 use crate::ai::tool_executor::ToolExecutor;
 use crate::ai::tools::ToolSpec;
+use crate::error::VoloError;
 
 /// 最大对话轮数，防止失控循环。
 pub const MAX_ROUNDS: usize = 8;
@@ -161,7 +162,19 @@ pub async fn run_agent_loop(
             response.tool_calls.clone(),
         ));
 
+        let mut indeterminate = None;
         for call in &response.tool_calls {
+            if indeterminate.is_some() {
+                // Keep the tool-call protocol complete for a later user turn,
+                // without actually executing the remaining calls in this batch.
+                let reason = "未执行：此前工具结果未知，需要用户核实后再继续";
+                log_event(
+                    "tool_skipped",
+                    json!({ "name": call.name, "reason": reason }),
+                );
+                messages.push(Message::tool_result(call.id.clone(), reason.into()));
+                continue;
+            }
             log_event(
                 "tool_call",
                 json!({ "name": call.name, "args": call.arguments }),
@@ -175,7 +188,12 @@ pub async fn run_agent_loop(
 
             let result_text = match executor.execute(&call.name, call.arguments.clone()).await {
                 Ok(value) => value_to_text(&value),
-                Err(e) => format!("Error: {}", e),
+                Err(e) => {
+                    if matches!(&e, VoloError::OutcomeUnknown(_)) {
+                        indeterminate = Some(e.to_string());
+                    }
+                    format!("Error: {}", e)
+                }
             };
 
             log_event(
@@ -190,6 +208,15 @@ pub async fn run_agent_loop(
             });
 
             messages.push(Message::tool_result(call.id.clone(), result_text));
+        }
+
+        if let Some(message) = indeterminate {
+            // Do not give the model another automatic retry opportunity.
+            log_event("error", json!({ "message": &message }));
+            emit(AgentEvent::error(message));
+            log_event("done", json!({ "reason": "indeterminate" }));
+            emit(AgentEvent::simple(AgentEventKind::Done));
+            return;
         }
     }
 

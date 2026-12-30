@@ -70,6 +70,9 @@ impl ToolExecutor for MockExecutor {
             self.calls.lock().unwrap().push((name.to_string(), args));
             match &self.result {
                 Ok(value) => Ok(value.clone()),
+                Err(VoloError::OutcomeUnknown(message)) => {
+                    Err(VoloError::OutcomeUnknown(message.clone()))
+                }
                 Err(error) => Err(VoloError::Other(error.to_string())),
             }
         })
@@ -640,4 +643,50 @@ fn test_load_history_busy_guard_and_continue() {
     assert_eq!(messages[2].content.as_deref(), Some("旧回答"));
     assert_eq!(messages[3].content.as_deref(), Some("追问"));
     manager.finish_turn(messages);
+}
+
+#[tokio::test]
+async fn unknown_tool_outcome_stops_agent_without_replay_or_incomplete_tool_protocol() {
+    let mut response = tool_call("first", "notification_show", json!({"body": "test"}));
+    response.tool_calls.push(ToolCall {
+        id: "second".into(),
+        name: "notification_show".into(),
+        arguments: json!({"body":"retry"}),
+    });
+    let backend = MockBackend::new(vec![response, final_answer("must not run another round")]);
+    let executor = MockExecutor {
+        result: Err(VoloError::OutcomeUnknown("callback lost".into())),
+        calls: Mutex::new(vec![]),
+    };
+    let mut messages = start_messages("notify");
+    let mut events = vec![];
+    run_agent_loop(
+        &backend,
+        &executor,
+        &mut messages,
+        &ToolRegistry::specs(),
+        |event| events.push(event),
+        &AtomicBool::new(false),
+        None,
+    )
+    .await;
+    assert_eq!(backend.seen.lock().unwrap().len(), 1);
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+    assert_eq!(messages[3].tool_call_id.as_deref(), Some("first"));
+    assert_eq!(messages[4].tool_call_id.as_deref(), Some("second"));
+    assert!(messages[4].content.as_deref().unwrap().contains("未执行"));
+    assert_eq!(
+        kinds(&events),
+        vec![
+            AgentEventKind::ToolCall,
+            AgentEventKind::ToolResult,
+            AgentEventKind::Error,
+            AgentEventKind::Done
+        ]
+    );
+    assert!(events[2]
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("不要自动重试"));
 }

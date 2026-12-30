@@ -108,23 +108,8 @@ impl SmokeHeadlessHost {
 }
 
 impl HeadlessHost for SmokeHeadlessHost {
-    fn call_envelope(&self, method: String, args_json: String) -> String {
-        let result = serde_json::from_str::<Value>(&args_json)
-            .map_err(VoloError::from)
-            .and_then(|args| self.call(&method, args));
-
-        match result {
-            Ok(data) => serde_json::to_string(&json!({
-                "ok": true,
-                "data": data,
-            }))
-            .unwrap(),
-            Err(error) => serde_json::to_string(&json!({
-                "ok": false,
-                "error": error.to_string(),
-            }))
-            .unwrap(),
-        }
+    fn call(&self, method: &str, args: Value) -> Result<Value> {
+        SmokeHeadlessHost::call(self, method, args)
     }
 }
 

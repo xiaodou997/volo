@@ -295,22 +295,22 @@ mod tests {
     }
 
     fn execution(status: WorkflowExecutionStatus) -> WorkflowExecution {
-        let failed = status == WorkflowExecutionStatus::Failed;
+        let unsuccessful = status != WorkflowExecutionStatus::Completed;
         WorkflowExecution {
             workflow_id: "daily".to_string(),
             status,
             steps: vec![WorkflowStepExecution {
                 step_id: "read".to_string(),
-                status: if failed {
-                    WorkflowStepStatus::Failed
-                } else {
-                    WorkflowStepStatus::Completed
+                status: match status {
+                    WorkflowExecutionStatus::Completed => WorkflowStepStatus::Completed,
+                    WorkflowExecutionStatus::Failed => WorkflowStepStatus::Failed,
+                    WorkflowExecutionStatus::Indeterminate => WorkflowStepStatus::Indeterminate,
                 },
                 output: Some(json!({ "secret": "must-not-be-persisted" })),
-                error: failed.then(|| "permission denied".to_string()),
+                error: unsuccessful.then(|| "permission denied".to_string()),
             }],
             output: Some(json!("also-not-persisted")),
-            error: failed.then(|| "permission denied".to_string()),
+            error: unsuccessful.then(|| "permission denied".to_string()),
         }
     }
 
@@ -446,5 +446,24 @@ mod tests {
 
         assert_eq!(list_runs(&dir, None).unwrap(), vec![record]);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn indeterminate_outcome_is_persisted_without_outputs() {
+        let workflow = workflow("daily", "Daily");
+        let time = Utc::now();
+        let record = build_record(
+            &workflow,
+            &execution(WorkflowExecutionStatus::Indeterminate),
+            time,
+            time,
+            12,
+        );
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["status"], "indeterminate");
+        assert_eq!(json["steps"][0]["status"], "indeterminate");
+        assert!(json.get("output").is_none());
+        assert!(json["steps"][0].get("output").is_none());
+        let restored: WorkflowRunRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.status, WorkflowExecutionStatus::Indeterminate);
     }
 }

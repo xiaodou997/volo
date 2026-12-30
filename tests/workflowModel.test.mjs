@@ -11,6 +11,7 @@ import {
   workflowRunErrorText,
   workflowRunFailedStep,
   workflowStepLabel,
+  workflowStatusLabel,
 } from '../src/workflow/model.ts';
 
 test('default workflow parses and demonstrates a typed step binding', () => {
@@ -92,4 +93,19 @@ test('step labels include tool names while AI steps remain concise', () => {
   assert.equal(workflowStepLabel(workflow, 'read'), 'read · clipboard_read');
   assert.equal(workflowStepLabel(workflow, 'summary'), 'summary · AI');
   assert.equal(workflowStepLabel(workflow, 'missing'), 'missing');
+});
+
+test('indeterminate workflow history is distinct from failure or success', () => {
+  const run = {
+    status: 'indeterminate',
+    steps: [
+      { stepId: 'prepare', status: 'completed' },
+      { stepId: 'notify', status: 'indeterminate' },
+    ],
+  };
+  assert.equal(workflowRunFailedStep(run)?.stepId, 'notify');
+  assert.match(workflowRunErrorText(run), /不要自动重试/);
+  assert.equal(workflowStatusLabel('indeterminate'), '结果未知');
+  assert.equal(workflowStatusLabel('completed'), '完成');
+  assert.equal(workflowStatusLabel('failed'), '失败');
 });
