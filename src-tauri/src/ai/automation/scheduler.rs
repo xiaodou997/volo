@@ -9,6 +9,7 @@
 //! - 仅此前成功的步骤均为已知只读操作时才按策略重试明确失败，且不跨过下次正常调度；
 //! - 缺失 Workflow 不会阻断 scheduler，下一周期仍会继续尝试。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -24,6 +25,7 @@ use crate::error::VoloError;
 use super::dispatch::{blocking, Dispatcher, MAX_WORKERS};
 use super::storage::{
     automations_dir, recover_interrupted, try_scheduler_lock, AttemptOutcome, DueAutomation,
+    StopGate,
 };
 
 const SCHEDULER_TICK: Duration = Duration::from_secs(15);
@@ -67,8 +69,8 @@ pub(crate) fn start(app: AppHandle) {
             ticks.tick().await;
             let handle = app.clone();
             if let Err(error) = dispatcher
-                .scan(&dir, Utc::now, move |claim| {
-                    execute_claim(handle.clone(), claim)
+                .scan(&dir, Utc::now, move |claim, gate| {
+                    execute_claim(handle.clone(), claim, gate)
                 })
                 .await
             {
@@ -81,13 +83,21 @@ pub(crate) fn start(app: AppHandle) {
 fn attempt_outcome(workflow: &Workflow, execution: &WorkflowExecution) -> AttemptOutcome {
     match execution.status {
         WorkflowExecutionStatus::Completed => AttemptOutcome::Completed,
+        WorkflowExecutionStatus::Stopped => AttemptOutcome::Stopped,
         WorkflowExecutionStatus::Indeterminate => AttemptOutcome::Indeterminate,
         WorkflowExecutionStatus::Failed if execution.can_retry(workflow) => AttemptOutcome::Failed,
         WorkflowExecutionStatus::Failed => AttemptOutcome::FailedNoReplay,
     }
 }
 
-async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
+fn check_stop(
+    gate: &Arc<StopGate>,
+) -> impl std::future::Future<Output = crate::error::Result<bool>> {
+    let gate = Arc::clone(gate);
+    blocking(move || gate.requested())
+}
+
+async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> AttemptOutcome {
     let automation_id = claim.automation.id.clone();
     let workflow_id = claim.automation.workflow_id.clone();
     let scheduled_for = claim.scheduled_for;
@@ -111,7 +121,8 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
     let run_context =
         WorkflowRunContext::automation(automation_id.clone(), scheduled_for, retry_attempt);
 
-    match run_workflow_background(app, &workflow, None, run_context).await {
+    let gate = Arc::new(gate);
+    match run_workflow_background(app, &workflow, None, run_context, || check_stop(&gate)).await {
         Ok(execution) => {
             let outcome = attempt_outcome(&workflow, &execution);
             tracing::info!(
@@ -144,6 +155,8 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
 
 #[cfg(test)]
 mod mcp_smoke;
+#[cfg(test)]
+mod stop_smoke;
 
 #[cfg(test)]
 mod tests {

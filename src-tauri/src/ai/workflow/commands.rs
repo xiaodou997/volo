@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -8,15 +9,14 @@ use crate::ai::background_tools::BackgroundToolExecutor;
 use crate::ai::llm::OpenAiBackend;
 use crate::ai::mcp::McpRegistry;
 use crate::ai::plugin_tools::{AgentToolExecutor, PluginToolState};
-use crate::ai::tool_executor::ToolExecutor;
 use crate::core::config::{Config, LlmConfig};
 use crate::core::permission::PermissionEngine;
 use crate::error::{Result, VoloError};
 use crate::plugin::manager::PluginState;
 
 use super::{
-    execute_workflow, validate_workflow, Workflow, WorkflowExecution, WorkflowStep,
-    WorkflowToolRunner,
+    execute_workflow, execute_workflow_guarded, validate_workflow, Workflow, WorkflowExecution,
+    WorkflowStep, WorkflowToolRunner,
 };
 
 #[path = "history.rs"]
@@ -57,23 +57,12 @@ fn llm_config_for(app: &AppHandle, workflow: &Workflow) -> Result<Option<LlmConf
 async fn execute_and_record(
     app: &AppHandle,
     workflow: &Workflow,
-    input: Value,
-    executor: &dyn ToolExecutor,
-    llm_backend: Option<&OpenAiBackend>,
     run_context: history::WorkflowRunContext,
-    ai_timeout: Option<Duration>,
+    execution: impl Future<Output = Result<WorkflowExecution>>,
 ) -> Result<WorkflowExecution> {
     let started_at = Utc::now();
     let started = Instant::now();
-    let runner = match (llm_backend, ai_timeout) {
-        (Some(backend), Some(timeout)) => {
-            WorkflowToolRunner::with_backend_timeout(executor, backend, timeout)
-        }
-        (Some(backend), None) => WorkflowToolRunner::with_backend(executor, backend),
-        (None, _) => WorkflowToolRunner::new(executor),
-    };
-
-    let execution = execute_workflow(workflow, input, &runner).await?;
+    let execution = execution.await?;
     let finished_at = Utc::now();
     let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let record = history::build_record_with_context(
@@ -161,14 +150,15 @@ pub async fn workflow_run(
         principal: &principal,
     };
 
+    let runner = match llm_backend.as_ref() {
+        Some(backend) => WorkflowToolRunner::with_backend(&executor, backend),
+        None => WorkflowToolRunner::new(&executor),
+    };
     execute_and_record(
         &app,
         &workflow,
-        input.unwrap_or(Value::Null),
-        &executor,
-        llm_backend.as_ref(),
         history::WorkflowRunContext::manual(),
-        None,
+        execute_workflow(&workflow, input.unwrap_or(Value::Null), &runner),
     )
     .await
 }
@@ -177,11 +167,12 @@ pub async fn workflow_run(
 ///
 /// 与手动 Workflow 共用 LLM、MCP、step runner 与 History；仅 ToolExecutor 切换为
 /// non-interactive background 模式，因此不会 emit 权限审批或 renderer plugin-tool-call。
-pub(crate) async fn run_workflow_background(
+pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
     app: AppHandle,
     workflow: &Workflow,
     input: Option<Value>,
     run_context: history::WorkflowRunContext,
+    should_stop: impl Fn() -> F,
 ) -> Result<WorkflowExecution> {
     validate_workflow(workflow)?;
     let llm_backend = llm_config_for(&app, workflow)?
@@ -200,14 +191,17 @@ pub(crate) async fn run_workflow_background(
         principal: &principal,
     };
 
+    let runner = match llm_backend.as_ref() {
+        Some(backend) => {
+            WorkflowToolRunner::with_backend_timeout(&executor, backend, BACKGROUND_AI_STEP_TIMEOUT)
+        }
+        None => WorkflowToolRunner::new(&executor),
+    };
     execute_and_record(
         &app,
         workflow,
-        input.unwrap_or(Value::Null),
-        &executor,
-        llm_backend.as_ref(),
         run_context,
-        Some(BACKGROUND_AI_STEP_TIMEOUT),
+        execute_workflow_guarded(workflow, input.unwrap_or(Value::Null), &runner, should_stop),
     )
     .await
 }

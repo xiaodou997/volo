@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
 
 use super::storage::{
-    finish_attempt, reconcile_abandoned, scan_due, start_next, AttemptOutcome, AutomationRecord,
-    DueAutomation,
+    admit_next, finish_attempt, reconcile_abandoned, scan_due, AttemptOutcome, AutomationRecord,
+    DueAutomation, StopGate,
 };
 use crate::error::{Result, VoloError};
 
@@ -68,7 +68,7 @@ impl Dispatcher {
     pub(super) async fn scan<C, F, Fut>(&mut self, dir: &Path, clock: C, execute: F) -> Result<()>
     where
         C: Fn() -> DateTime<Utc> + Clone + Send + 'static,
-        F: Fn(DueAutomation) -> Fut + Clone + Send + 'static,
+        F: Fn(DueAutomation, StopGate) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = AttemptOutcome> + Send + 'static,
     {
         // Reap finished workers only. A slow workflow cannot hold up scans
@@ -108,7 +108,7 @@ async fn drain<C, F, Fut>(
 ) -> Result<()>
 where
     C: Fn() -> DateTime<Utc> + Clone + Send + 'static,
-    F: Fn(DueAutomation) -> Fut + Send + 'static,
+    F: Fn(DueAutomation, StopGate) -> Fut + Send + 'static,
     Fut: Future<Output = AttemptOutcome> + Send,
 {
     loop {
@@ -117,20 +117,20 @@ where
         let lost = Arc::clone(&abandoned);
         // Arm only after admission commits, in the blocking task itself:
         // even dropping its reply must leave the committed ID recoverable.
-        let Some((claim, mut receipt)) = blocking(move || {
-            Ok(start_next(&path, now)?.map(|claim| {
+        let Some((claim, gate, mut receipt)) = blocking(move || {
+            Ok(admit_next(&path, now)?.map(|(claim, gate)| {
                 let receipt = Receipt {
                     id: Some(claim.occurrence_id.clone()),
                     abandoned: lost,
                 };
-                (claim, receipt)
+                (claim, gate, receipt)
             }))
         })
         .await?
         else {
             return Ok(());
         };
-        let outcome = execute(claim.clone()).await;
+        let outcome = execute(claim.clone(), gate).await;
         let finished = clock();
         let path = dir.clone();
         let result =
@@ -171,7 +171,7 @@ async fn commit_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::automation::storage::{list_automations, save_automation};
+    use crate::ai::automation::storage::{list_automations, save_automation, start_next};
     use crate::ai::automation::{AutomationTrigger, WorkflowAutomation};
     use chrono::TimeZone;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -218,7 +218,7 @@ mod tests {
             pool.scan(
                 dir,
                 move || at(clock.load(Ordering::SeqCst)),
-                move |claim| {
+                move |claim, _gate| {
                     let (done, rx) = oneshot::channel();
                     tx.send((claim, done)).unwrap();
                     async move { rx.await.unwrap() }

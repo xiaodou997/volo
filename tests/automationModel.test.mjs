@@ -145,3 +145,12 @@ test('attempt timestamps show the local year and do not invent invalid times', (
   assert.ok(formatAttemptTime(sample).includes(String(local.getFullYear())));
   assert.ok(formatAttemptTime(sample).includes(String(local.getMinutes()).padStart(2, '0')));
 });
+
+test('a stop request never hides the actual outcome of an admitted call', () => {
+  const label = status => attemptLabel({ status, attempt: 1, stopRequested: true });
+  assert.equal(label('running'), '已请求停止');
+  assert.equal(label('cancelled'), '已停止');
+  assert.equal(label('completed'), '执行完成');
+  assert.equal(label('failed'), '执行失败');
+  assert.equal(label('indeterminate'), '结果待核实');
+});

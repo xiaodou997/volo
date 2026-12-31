@@ -282,7 +282,15 @@ side effects; reconcile and disable scheduled automations before using
 that backup. No procedure should delete the SQLite database merely to make
 an old client start. The migration has not run on a real user profile.
 
-The internal journal persists only occurrence identity, definition, timing,
+Schema v2 adds a single `stop_requested` flag, off for existing rows.
+Both the v1 upgrade and a fresh import set the version marker in the same
+transaction as the change. No status, index or history is rebuilt. Older
+v1 schedulers reject v2 on open; do not manually lower the schema version.
+First rehearse with an offline copy and check both the journal and upcoming
+tasks before enabling a new scheduler. A new `stopped` audit record may
+not be readable in older versions.
+
+The journal keeps occurrence identity, definition, timing, stop requests
 and status, not workflow inputs/outputs or actual screen/clipboard content.
 An interrupted terminal write can leave a running row until the next
 successful reconciliation. Workflow Run History is a separate best-effort audit.
@@ -299,7 +307,7 @@ attempts arrive. A missing cursor is an error, not a silent page reset.
   selected. **仅当前任务** toggles that filter. History survives deletion;
   reusing an ID includes earlier definitions. The workflow ID on each row
   comes from the snapshot at enqueue time, not today's editable form.
-- Only IDs, planned and due times, attempt number and status cross this
+- Only IDs, planned and due times, attempt number, stop flag and status cross this
   IPC boundary. The timestamps are shown in local time, not claimed actual
   execution or notification delivery times. Legacy retries without a known
   original time show only the retry deadline. Before the first scan, an
@@ -313,12 +321,38 @@ attempts arrive. A missing cursor is an error, not a silent page reset.
   reloads runtime state without replacing unsaved form edits.
 - **取消本次排队** and **取消本次重试** require confirmation. SQLite compares both IDs and
   changes only pending to cancelled. If admission won the race, cancellation
-  reports no change. A missing acknowledgement requires a refresh. Running
-  work is never interrupted; the next regular schedule stays intact.
+  reports no change. A stale cancellation never becomes a stop request.
+  A missing acknowledgement requires a refresh.
 
-This increment does not delete journal entries, alter the schema, expose
-tool data, or add background polling. Retention and further reconciliation
-remain separate work; unknown outcomes must not be silently discarded.
+### Stop a running automation between steps
+
+Choose **停止后续步骤** and confirm. **已请求停止** means the request was
+recorded, not that execution has stopped. Refresh the journal for the
+outcome. This only targets the named running attempt, not manual runs,
+other retries or the next regular occurrence.
+
+- A short SQLite read admits each workflow step, including the first.
+  It reuses the worker's admission connection on the blocking pool.
+  The query finishes before the call. No new poll loop or worker is added.
+  A stop committed after that read cannot interrupt the admitted step,
+  undo effects or abort background setup. A stuck call may still wait.
+- **已停止** means at least one step was skipped. The journal retains
+  `cancelled` with `stopRequested: true`; workflow history records
+  `stopped` and only steps that ran. Normal completion of a final step
+  stays completed, even if a stop was requested while it ran.
+- Failure stays failed. If the stop was accepted, the same terminal
+  transaction suppresses retry. If failure committed first, the old stop
+  request is rejected; cancel the pending retry separately.
+- A lost reply, a failed gate read or a crash with no durable outcome
+  stays indeterminate, never a successful stop. Check actual external
+  effects. No journal or audit entries are purged by this change.
+
+Regression fixtures pause a simulated tool with a channel, request a stop
+through a second connection and verify calls, journal, saved audit,
+retry suppression and the next normal occurrence. They cover stop before
+step one, between two steps, during the final step, known failure, lost
+reply, unreadable state and the no-stop control. These are not physical
+device, live third-party service or in-place user-profile tests.
 
 ### Journal reads with long histories
 

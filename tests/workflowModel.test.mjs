@@ -14,6 +14,13 @@ import {
   workflowStatusLabel,
 } from '../src/workflow/model.ts';
 
+test('stopping between steps is not a workflow failure', () => {
+  const run = { status: 'stopped', steps: [{ stepId: 'read', status: 'completed' }] };
+  assert.equal(workflowStatusLabel(run.status), '已停止');
+  assert.equal(workflowRunFailedStep(run), null);
+  assert.equal(workflowRunErrorText(run), '');
+});
+
 test('default workflow parses and demonstrates a typed step binding', () => {
   const workflow = parseWorkflowDefinition(DEFAULT_WORKFLOW_TEXT);
   assert.equal(workflow.id, 'clipboard-notify');

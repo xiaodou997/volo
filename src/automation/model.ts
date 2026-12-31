@@ -207,6 +207,7 @@ export interface AutomationAttempt {
   dueAt: string;
   attempt: number;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'indeterminate' | 'cancelled';
+  stopRequested?: boolean;
 }
 
 export interface AutomationAttemptPage {
@@ -215,13 +216,13 @@ export interface AutomationAttemptPage {
   hasUnknown: boolean;
 }
 
-export function attemptLabel({ status, attempt }: Pick<AutomationAttempt, 'status' | 'attempt'>): string {
+export function attemptLabel({ status, attempt, stopRequested }: Pick<AutomationAttempt, 'status' | 'attempt' | 'stopRequested'>): string {
   switch (status) {
     case 'pending': return attempt > 0 ? '等待重试' : '排队中';
-    case 'running': return '已开始';
+    case 'running': return stopRequested ? '已请求停止' : '已开始';
     case 'completed': return '执行完成';
     case 'failed': return '执行失败';
-    case 'cancelled': return '已取消';
+    case 'cancelled': return stopRequested ? '已停止' : '已取消';
     case 'indeterminate': return '结果待核实';
     default: return '未知状态';
   }

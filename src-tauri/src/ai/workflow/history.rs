@@ -300,14 +300,19 @@ mod tests {
     }
 
     fn execution(status: WorkflowExecutionStatus) -> WorkflowExecution {
-        let unsuccessful = status != WorkflowExecutionStatus::Completed;
+        let unsuccessful = matches!(
+            status,
+            WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::Indeterminate
+        );
         WorkflowExecution {
             workflow_id: "daily".to_string(),
             status,
             steps: vec![WorkflowStepExecution {
                 step_id: "read".to_string(),
                 status: match status {
-                    WorkflowExecutionStatus::Completed => WorkflowStepStatus::Completed,
+                    WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Stopped => {
+                        WorkflowStepStatus::Completed
+                    }
                     WorkflowExecutionStatus::Failed => WorkflowStepStatus::Failed,
                     WorkflowExecutionStatus::Indeterminate => WorkflowStepStatus::Indeterminate,
                 },
