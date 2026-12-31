@@ -143,6 +143,9 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
 }
 
 #[cfg(test)]
+mod mcp_smoke;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

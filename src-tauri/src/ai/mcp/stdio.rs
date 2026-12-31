@@ -45,7 +45,15 @@ pub struct McpConnection<R, W> {
     pending: Arc<Mutex<Replies>>,
     next_id: AtomicU64,
     tools: Vec<McpToolInfo>,
+    reader_task: tokio::task::JoinHandle<()>,
     _reader: PhantomData<fn() -> R>,
+}
+
+impl<R, W> Drop for McpConnection<R, W> {
+    fn drop(&mut self) {
+        // The peer may keep stdout open even after we drop the writer.
+        self.reader_task.abort();
+    }
 }
 
 impl<R, W> McpConnection<R, W>
@@ -80,13 +88,13 @@ where
         // 后台读循环：只分发 response（有 id 且无 method）；
         // server 主动发的 request/notification 忽略。读到 EOF 后 fail 所有 pending。
         let pending_reader = pending.clone();
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
                         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                            warn!("MCP: 无法解析的消息行: {}", line);
+                            warn!("MCP: 无法解析的消息行");
                             continue;
                         };
                         if msg.get("method").is_some() {
@@ -119,7 +127,8 @@ where
             }
         });
 
-        let conn = Self {
+        let mut conn = Self {
+            reader_task,
             writer: tokio::sync::Mutex::new(Some(writer)),
             pending,
             next_id: AtomicU64::new(1),
@@ -143,9 +152,8 @@ where
         conn.notify("notifications/initialized", json!({})).await?;
 
         let result = conn.request("tools/list", json!({})).await?;
-        let tools = parse_tools_list(&result);
-
-        Ok(Self { tools, ..conn })
+        conn.tools = parse_tools_list(&result);
+        Ok(conn)
     }
 
     /// 调用工具：tools/call（默认 30s 超时）。
@@ -242,10 +250,17 @@ where
         let writer = slot
             .as_mut()
             .ok_or_else(|| VoloError::Other("MCP 写入通道已关闭".into()))?;
-        let written = writer.write(line.as_bytes()).await?;
-        if written == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-        }
+        let written = match writer.write(line.as_bytes()).await {
+            Ok(0) => {
+                *slot = None;
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            Ok(n) => n,
+            Err(error) => {
+                *slot = None;
+                return Err(error.into());
+            }
+        };
         if let Some(started) = started {
             *started = true;
         }
@@ -254,6 +269,18 @@ where
         writer.flush().await?;
         *slot = Some(writer);
         Ok(())
+    }
+
+    // A busy writer may temporarily own the stream. If it was actually
+    // lost mid-frame, allow other dispatched requests to drain before
+    // replacing the child. A slow or missing reply alone is not EOF.
+    pub(super) fn retired(&self) -> bool {
+        let Ok(replies) = self.pending.lock() else {
+            return true;
+        };
+        replies.closed
+            || (replies.waiting.is_empty()
+                && self.writer.try_lock().is_ok_and(|writer| writer.is_none()))
     }
 
     /// 已握手拿到的工具列表。
@@ -306,6 +333,7 @@ mod tests {
         assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
         assert!(client.pending.lock().unwrap().waiting.is_empty());
 
+        assert!(!client.retired());
         let respond = async {
             let second = next(&mut lines).await;
             assert_ne!(request["id"], second["id"]);
@@ -347,6 +375,7 @@ mod tests {
             Err(VoloError::OutcomeUnknown(_))
         ));
         assert!(client.pending.lock().unwrap().waiting.is_empty());
+        assert!(client.retired());
         assert!(matches!(
             client.call_tool("after-eof", json!({})).await,
             Err(VoloError::Other(_))
@@ -385,6 +414,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VoloError::Other(_)));
         assert!(client.pending.lock().unwrap().waiting.is_empty());
+        assert!(!client.retired());
         drop(held);
         // No reader drains the 1 KiB pipe. This JSON line cannot fit.
         let err = client
@@ -393,10 +423,64 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VoloError::OutcomeUnknown(_)));
         assert!(client.writer.lock().await.is_none());
+        assert!(client.retired());
         assert!(matches!(
             client.call_tool("next", json!({})).await,
             Err(VoloError::Other(_))
         ));
         assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_broken_writer_does_not_retire_an_outstanding_reply() {
+        let (client, mut lines, mut writer) = pair().await;
+        let server = async {
+            let request = next(&mut lines).await;
+            let result = client
+                .call_tool_with_timeout(
+                    "partial",
+                    json!({"body":"x".repeat(4096)}),
+                    Duration::from_millis(50),
+                )
+                .await;
+            assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
+            assert!(!client.retired());
+            let msg = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+            writer
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (first, ()) = tokio::join!(client.call_tool("first", json!({})), server);
+        assert_eq!(first.unwrap(), json!(""));
+        assert!(client.retired());
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_before_first_byte_retires_without_claiming_dispatch() {
+        let (stream, peer) = duplex(64);
+        drop(peer);
+        let mut slot = Some(stream);
+        let mut started = false;
+        let result =
+            McpConnection::<DuplexStream, _>::write_line(&mut slot, &json!({}), Some(&mut started))
+                .await;
+        assert!(result.is_err());
+        assert!(!started);
+        assert!(slot.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_client_stops_reader_even_if_peer_holds_stdout_open() {
+        let (client, _input, _writer) = pair().await;
+        let state = Arc::downgrade(&client.pending);
+        drop(client);
+        timeout(Duration::from_secs(2), async {
+            while state.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached reader retained the connection state");
     }
 }
