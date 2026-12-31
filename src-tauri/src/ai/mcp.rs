@@ -33,7 +33,7 @@ use super::tools::ToolSpec;
 pub use http::McpHttpClient;
 pub use protocol::McpToolInfo;
 #[cfg(test)]
-use protocol::{parse_sse_response, rpc_outcome, PROTOCOL_VERSION};
+use protocol::{rpc_outcome, SseReply, PROTOCOL_VERSION};
 pub use stdio::McpConnection;
 
 /// 单 server 连接（含握手 + tools/list）超时
@@ -554,149 +554,12 @@ mod tests {
                     event: message\n\
                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\
                     \n";
-        assert_eq!(parse_sse_response(body, 2).unwrap(), json!({ "ok": true }));
-        assert!(parse_sse_response(body, 99).is_err());
+        let msg = SseReply::default().push(body.as_bytes(), 2).unwrap();
+        assert_eq!(rpc_outcome(&msg).unwrap(), json!({ "ok": true }));
+        assert!(SseReply::default().push(body.as_bytes(), 99).is_none());
         let err_body =
             "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"bad\"}}\n\n";
-        assert!(parse_sse_response(err_body, 1)
-            .unwrap_err()
-            .to_string()
-            .contains("bad"));
-    }
-
-    #[tokio::test]
-    async fn test_http_connect_and_call() {
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-
-        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-            haystack.windows(needle.len()).position(|w| w == needle)
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf: Vec<u8> = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end = loop {
-                        match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => {
-                                buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = find(&buf, b"\r\n\r\n") {
-                                    break pos;
-                                }
-                            }
-                        }
-                    };
-                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let content_len = headers
-                        .lines()
-                        .find_map(|l| {
-                            let lower = l.to_ascii_lowercase();
-                            lower
-                                .strip_prefix("content-length: ")
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    let mut body = buf[header_end + 4..].to_vec();
-                    while body.len() < content_len {
-                        match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => body.extend_from_slice(&tmp[..n]),
-                        }
-                    }
-                    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let has_sid = headers
-                        .to_ascii_lowercase()
-                        .contains("mcp-session-id: sid-123");
-                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-
-                    let (status, content_type, extra, resp_body) = match method {
-                        "initialize" => (
-                            "200 OK",
-                            "application/json",
-                            "Mcp-Session-Id: sid-123\r\n",
-                            json!({
-                                "jsonrpc": "2.0", "id": id,
-                                "result": {
-                                    "protocolVersion": PROTOCOL_VERSION,
-                                    "capabilities": {},
-                                    "serverInfo": { "name": "mock-http", "version": "0.1.0" },
-                                }
-                            })
-                            .to_string(),
-                        ),
-                        "notifications/initialized" => {
-                            ("202 Accepted", "text/plain", "", String::new())
-                        }
-                        "tools/list" if has_sid => (
-                            "200 OK",
-                            "application/json",
-                            "",
-                            json!({
-                                "jsonrpc": "2.0", "id": id,
-                                "result": { "tools": [{
-                                    "name": "ping",
-                                    "description": "HTTP 回显",
-                                    "inputSchema": { "type": "object" },
-                                }] }
-                            })
-                            .to_string(),
-                        ),
-                        "tools/call" if has_sid => {
-                            let text = msg["params"]["arguments"]["text"].clone();
-                            let frame = json!({
-                                "jsonrpc": "2.0", "id": id,
-                                "result": { "content": [{ "type": "text", "text": text }] }
-                            });
-                            (
-                                "200 OK",
-                                "text/event-stream",
-                                "",
-                                format!("event: message\ndata: {}\n\n", frame),
-                            )
-                        }
-                        _ => (
-                            "400 Bad Request",
-                            "application/json",
-                            "",
-                            json!({
-                                "jsonrpc": "2.0", "id": id,
-                                "error": { "code": -32000, "message": "missing session id" }
-                            })
-                            .to_string(),
-                        ),
-                    };
-
-                    let response = format!(
-                        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        status,
-                        content_type,
-                        extra,
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = sock.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-
-        let url = format!("http://{}/mcp", addr);
-        let client = McpHttpClient::connect(&url).await.expect("HTTP 握手失败");
-
-        let tools = client.tools();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "ping");
-
-        let result = client
-            .call_tool("ping", json!({ "text": "hello-http" }))
-            .await
-            .unwrap();
-        assert_eq!(result, Value::String("hello-http".to_string()));
+        let err = SseReply::default().push(err_body.as_bytes(), 1).unwrap();
+        assert!(rpc_outcome(&err).unwrap_err().to_string().contains("bad"));
     }
 }

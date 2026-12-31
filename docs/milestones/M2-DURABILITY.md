@@ -66,10 +66,36 @@ a different call. Cancelling a caller unregisters its ID, not the remote
 operation; a broken partial line retires that writer rather than corrupting
 the next request. A retired connection requires a fresh connection.
 
-The handshake, explicit RPC/tool errors and normal future occurrences
-keep their existing behavior. This covers stdio, not HTTP or AI backend
-timeouts. It does not make a multi-step workflow atomic: a later known
-failure can still trigger a configured retry from the beginning.
+### Missing MCP HTTP replies
+
+On `b010547`, a loopback MCP counter received the same scheduled call at
+12:15 and 12:16 after it read the POST and closed without replying. A
+different response ID or an HTTP 502 containing a success body could
+instead mark the attempt completed. Neither outcome is a reliable receipt.
+
+The HTTP client now waits for a matching JSON-RPC reply, not a server
+request with the same ID. An SSE event must be complete, but the stream
+need not close. Only initialization may resolve a same-origin 307/308;
+configure the final endpoint directly for other redirects. Tool POSTs do
+not follow redirects or use reqwest's retry policy. Only initialization
+sets the session ID. Request construction and connection errors remain
+ordinary failures. Timeouts, lost or malformed replies, mismatched IDs
+and non-200 responses to tools/call are **indeterminate**. Check the
+remote effect before acting again. Both transports preserve explicit
+RPC/tool errors and allow empty content arrays, not missing content.
+
+An isolated Linux test used the MCP registry, workflow executor and
+SQLite storage with a mock server. For each of 14 responses, schedule a
+15-minute task with one retry after a minute; scan at 12:15, 12:16 and
+12:30. In 20 repeat runs the 10 ambiguous cases never caused a 12:16
+retry or a false success. The explicit rejection still retried, the three
+successful cases completed, and all cases ran at 12:30. These simulated
+times are not production telemetry. Run the in-tree transport regressions
+with `cargo test --locked --lib ai::mcp::` from `src-tauri`.
+
+These guards do not cover AI backend timeouts or make a multi-step
+workflow atomic: a later known failure can still trigger a configured
+retry from the beginning.
 
 ## Dispatch and capacity
 
