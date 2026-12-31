@@ -14,6 +14,7 @@ import {
   type AutomationRecord,
   type PermissionPreflightStatus,
 } from '../automation/model';
+import AutomationJournal from './AutomationJournal.vue';
 import type { WorkflowOption } from '../workflow/model';
 
 const props = defineProps<{
@@ -21,6 +22,7 @@ const props = defineProps<{
   permissionRevision: number;
 }>();
 
+const showJournal = ref(false);
 const records = shallowRef<AutomationRecord[]>([]);
 const selectedAutomationId = ref('');
 const id = ref('');
@@ -316,7 +318,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="automation-panel">
+  <div class="automation-panel" :class="{ 'journal-open': showJournal }">
     <section class="automation-editor">
       <div class="panel-title">
         <div>
@@ -538,73 +540,78 @@ onMounted(() => {
     <section class="automation-overview">
       <div class="panel-title">
         <div>
-          <strong>Scheduler 状态</strong>
-          <span>{{ records.length }} 个 Automation</span>
+          <strong>{{ showJournal ? '调度记录' : '调度概览' }}</strong>
+          <span v-if="!showJournal">{{ records.length }} 个任务</span>
         </div>
-      </div>
-
-      <article v-if="selectedRecord" class="scheduler-card">
-        <div class="scheduler-heading">
-          <span :class="['scheduler-dot', { enabled: selectedRecord.enabled }]"></span>
-          <strong>{{ selectedRecord.id }}</strong>
-          <span :class="['state-pill', { enabled: selectedRecord.enabled }]">
-            {{ selectedRecord.enabled ? 'Enabled' : 'Disabled' }}
-          </span>
-        </div>
-        <dl class="scheduler-meta">
-          <div>
-            <dt>Workflow</dt>
-            <dd>{{ workflowName }}</dd>
-          </div>
-          <div>
-            <dt>Cadence</dt>
-            <dd>{{ automationTriggerLabel(selectedRecord) }}</dd>
-          </div>
-          <div>
-            <dt>Next run</dt>
-            <dd>{{ selectedRecord.enabled ? formatAutomationNextRun(selectedRecord.nextRunAt) : '已停用' }}</dd>
-          </div>
-          <div>
-            <dt>Retry</dt>
-            <dd>{{ automationRetryLabel(selectedRecord) }}</dd>
-          </div>
-        </dl>
-      </article>
-
-      <div v-else class="scheduler-empty">
-        选择一个已保存 Automation，可以查看当前 nextRunAt。Scheduler 每 15 秒检查一次到期任务。
-      </div>
-
-      <div class="policy-card">
-        <strong>后台执行规则</strong>
-        <ul>
-          <li>错过的 interval / daily 周期不补跑，只执行恢复后的一个到期周期。</li>
-          <li>Daily 使用当前系统本地时区；遇到 DST 跳时会顺延到第一个有效分钟。</li>
-          <li>Medium / High / Critical 能力必须提前授予 Workflow <code>Always</code> 权限。</li>
-          <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
-          <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
-          <li>未配置 Retry 时失败不会重试；启用后按固定间隔重试，且不会跨过下一次正常调度。</li>
-          <li>每次执行结果仍会写入 Workflow「最近运行」，便于审计失败与重试过程。</li>
-        </ul>
-      </div>
-
-      <div v-if="records.length" class="automation-list">
-        <button
-          v-for="record in records"
-          :key="record.id"
-          class="automation-card"
-          :class="{ active: record.id === selectedAutomationId }"
-          @click="selectedAutomationId = record.id; loadSelectedAutomation()"
-        >
-          <div class="automation-card-heading">
-            <strong>{{ record.id }}</strong>
-            <span>{{ automationTriggerLabel(record) }}</span>
-          </div>
-          <div class="automation-card-meta">
-            <span>{{ record.workflowId }}</span>
-            <span>{{ record.enabled ? formatAutomationNextRun(record.nextRunAt) : '已停用' }}</span>
-          </div>
+        <button class="ghost-btn" @click="showJournal = !showJournal">
+          {{ showJournal ? '返回概览' : '查看记录' }}
         </button>
+      </div>
+      <AutomationJournal v-if="showJournal" :selected-id="selectedRecord?.id" />
+      <div v-else class="overview-content">
+        <article v-if="selectedRecord" class="scheduler-card">
+          <div class="scheduler-heading">
+            <span :class="['scheduler-dot', { enabled: selectedRecord.enabled }]"></span>
+            <strong>{{ selectedRecord.id }}</strong>
+            <span :class="['state-pill', { enabled: selectedRecord.enabled }]">
+              {{ selectedRecord.enabled ? 'Enabled' : 'Disabled' }}
+            </span>
+          </div>
+          <dl class="scheduler-meta">
+            <div>
+              <dt>Workflow</dt>
+              <dd>{{ workflowName }}</dd>
+            </div>
+            <div>
+              <dt>Cadence</dt>
+              <dd>{{ automationTriggerLabel(selectedRecord) }}</dd>
+            </div>
+            <div>
+              <dt>Next run</dt>
+              <dd>{{ selectedRecord.enabled ? formatAutomationNextRun(selectedRecord.nextRunAt) : '已停用' }}</dd>
+            </div>
+            <div>
+              <dt>Retry</dt>
+              <dd>{{ automationRetryLabel(selectedRecord) }}</dd>
+            </div>
+          </dl>
+        </article>
+
+        <div v-else class="scheduler-empty">
+          选择一个已保存 Automation，可以查看当前 nextRunAt。Scheduler 每 15 秒检查一次到期任务。
+        </div>
+
+        <div class="policy-card">
+          <strong>后台执行规则</strong>
+          <ul>
+            <li>错过的 interval / daily 周期不补跑，只执行恢复后的一个到期周期。</li>
+            <li>Daily 使用当前系统本地时区；遇到 DST 跳时会顺延到第一个有效分钟。</li>
+            <li>Medium / High / Critical 能力必须提前授予 Workflow <code>Always</code> 权限。</li>
+            <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
+            <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
+            <li>未配置 Retry 时失败不会重试；启用后按固定间隔重试，且不会跨过下一次正常调度。</li>
+            <li>调度记录展示排队与执行状态；工作流步骤详情可在「最近运行」中查看。</li>
+          </ul>
+        </div>
+
+        <div v-if="records.length" class="automation-list">
+          <button
+            v-for="record in records"
+            :key="record.id"
+            class="automation-card"
+            :class="{ active: record.id === selectedAutomationId }"
+            @click="selectedAutomationId = record.id; loadSelectedAutomation()"
+          >
+            <div class="automation-card-heading">
+              <strong>{{ record.id }}</strong>
+              <span>{{ automationTriggerLabel(record) }}</span>
+            </div>
+            <div class="automation-card-meta">
+              <span>{{ record.workflowId }}</span>
+              <span>{{ record.enabled ? formatAutomationNextRun(record.nextRunAt) : '已停用' }}</span>
+            </div>
+          </button>
+        </div>
       </div>
     </section>
   </div>
@@ -1170,5 +1177,12 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+@media (max-width: 639px) {
+  .automation-panel.journal-open { grid-template-columns: minmax(0, 1fr); }
+  .journal-open .automation-editor, .panel-title > div span { display: none; }
+  .notify-perm-row, .automation-toolbar, .panel-title { flex-wrap: wrap; }
+  .notify-perm-copy { flex: 1 1 110px; }
+  .automation-toolbar .grow { flex-basis: 100%; }
 }
 </style>
