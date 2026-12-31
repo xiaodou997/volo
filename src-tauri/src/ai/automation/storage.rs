@@ -17,6 +17,16 @@ use crate::error::{Result, VoloError};
 
 const MAX_PERSISTED_AUTOMATION_ID_BYTES: usize = 128;
 const SCHEMA_VERSION: i32 = 1;
+// Trusted schema literals, shared by the v1 CHECK and the journal query.
+// A new status requires a schema migration for existing databases too.
+const ATTEMPT_STATES: [&str; 6] = [
+    "pending",
+    "running",
+    "completed",
+    "failed",
+    "indeterminate",
+    "cancelled",
+];
 
 /// 后端托管的 Automation 持久化记录。
 ///
@@ -152,7 +162,8 @@ fn open_store(dir: &Path) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 0 {
-        tx.execute_batch("
+        tx.execute_batch(&format!(
+            "
             CREATE TABLE automations (
                 id TEXT PRIMARY KEY, generation TEXT NOT NULL, record TEXT NOT NULL
             );
@@ -160,12 +171,14 @@ fn open_store(dir: &Path) -> Result<Connection> {
                 id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, generation TEXT NOT NULL,
                 planned TEXT NOT NULL, due TEXT NOT NULL, attempt INTEGER NOT NULL,
                 definition TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed','indeterminate','cancelled')),
+                status TEXT NOT NULL CHECK(status IN ('{}')),
                 UNIQUE(automation_id,generation,planned,attempt)
             );
             CREATE INDEX attempts_ready ON attempts(status,due);
             CREATE INDEX attempts_owner ON attempts(automation_id,status);
-        ")?;
+        ",
+            ATTEMPT_STATES.join("','")
+        ))?;
         import_legacy(&tx, dir)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else if version != SCHEMA_VERSION {
@@ -382,6 +395,43 @@ pub struct AttemptPage {
 
 const PAGE_SIZE: usize = 10;
 
+fn page_sql(scoped: bool, unknown_only: bool) -> String {
+    const SELECT: &str =
+        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status
+         FROM attempts";
+    match (scoped, unknown_only) {
+        (false, false) => format!("{SELECT} WHERE rowid<=?1 ORDER BY rowid DESC LIMIT ?2"),
+        (true, true) => format!(
+            "{SELECT} WHERE automation_id=?3 AND status='indeterminate' AND rowid<=?1
+             ORDER BY rowid DESC LIMIT ?2"
+        ),
+        // The ready index orders by deadline, not insertion. Only sort
+        // integer keys here, then fetch definitions for the visible page.
+        (false, true) => format!(
+            "{SELECT} WHERE rowid IN (
+                SELECT rowid FROM attempts WHERE status='indeterminate' AND rowid<=?1
+                ORDER BY rowid DESC LIMIT ?2
+             ) ORDER BY rowid DESC"
+        ),
+        (true, false) => {
+            // attempts_owner orders by (automation_id, status, rowid).
+            // Seeking by owner alone still sorts the owner's entire past.
+            // Merge the disjoint ordered streams, stopping at page + 1.
+            let parts = ATTEMPT_STATES.map(|state| {
+                format!(
+                    "SELECT rowid AS rid FROM attempts
+                     WHERE automation_id=?3 AND status='{state}' AND rowid<=?1"
+                )
+            });
+            let streams = parts.join(" UNION ALL ");
+            format!(
+                "{SELECT} WHERE rowid IN ({streams} ORDER BY rid DESC LIMIT ?2)
+                 ORDER BY rowid DESC"
+            )
+        }
+    }
+}
+
 pub(super) fn list_attempts(
     dir: &Path,
     automation_id: Option<&str>,
@@ -403,24 +453,27 @@ pub(super) fn list_attempts(
     } else {
         i64::MAX
     };
+    // A nullable OR defeats the owner seek. Build just the selected scope
+    // from fixed predicates; all user values still use bound parameters.
+    let unknown_sql = if automation_id.is_some() {
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE status='indeterminate' AND automation_id=?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE status='indeterminate')"
+    };
     let has_unknown = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attempts WHERE status='indeterminate'
-         AND (?1 IS NULL OR automation_id=?1))",
-        [automation_id],
+        unknown_sql,
+        rusqlite::params_from_iter(automation_id),
         |r| r.get(0),
     )?;
-    // All filters are fixed SQL; identifiers and cursor values stay bound.
-    let mut sql = String::from(
-        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status
-         FROM attempts WHERE rowid<=?1 AND (?2 IS NULL OR automation_id=?2)",
-    );
-    if unknown_only {
-        sql.push_str(" AND status='indeterminate'");
-    }
-    sql.push_str(" ORDER BY rowid DESC LIMIT ?3");
+
+    let sql = page_sql(automation_id.is_some(), unknown_only);
     let mut stmt = tx.prepare(&sql)?;
-    let mut items = stmt
-        .query_map(params![last, automation_id, PAGE_SIZE + 1], |r| {
+    let rows = match automation_id {
+        Some(owner) => stmt.query(params![last, PAGE_SIZE + 1, owner])?,
+        None => stmt.query(params![last, PAGE_SIZE + 1])?,
+    };
+    let mut items = rows
+        .mapped(|r| {
             Ok(AttemptSummary {
                 id: r.get(0)?,
                 automation_id: r.get(1)?,
@@ -430,7 +483,7 @@ pub(super) fn list_attempts(
                 attempt: r.get(5)?,
                 status: r.get(6)?,
             })
-        })?
+        })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_before = (items.len() > PAGE_SIZE).then(|| items[PAGE_SIZE - 1].id.clone());
     items.truncate(PAGE_SIZE);
@@ -1416,6 +1469,108 @@ mod tests {
         );
         assert!(claim_due_automations(&dir, at(12, 16)).unwrap().is_empty());
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owner_page_does_not_walk_the_journal_or_sort_the_owners_history() {
+        let dir = test_dir();
+        let db = open_store(&dir).unwrap();
+        db.execute_batch(
+            r#"WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4096)
+               INSERT INTO attempts(id,automation_id,generation,planned,due,attempt,definition,status)
+               SELECT i, CASE WHEN i<=12 THEN 'rare' ELSE 'hot' END, 'g', i, i, 0,
+                 '{"workflowId":"w"}',
+                 CASE i%6 WHEN 0 THEN 'pending' WHEN 1 THEN 'running' WHEN 2 THEN 'failed'
+                          WHEN 3 THEN 'completed' WHEN 4 THEN 'indeterminate' ELSE 'cancelled' END
+               FROM seq;"#,
+        )
+        .unwrap();
+        for owner in ["rare", "hot", "missing"] {
+            let mut stmt = db.prepare(&page_sql(true, false)).unwrap();
+            let ids = stmt
+                .query_map(params![i64::MAX, PAGE_SIZE + 1, owner], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let end = match owner {
+                "rare" => 12,
+                "hot" => 4096,
+                _ => 0,
+            };
+            let expected: Vec<_> = (1..=end)
+                .rev()
+                .take(PAGE_SIZE + 1)
+                .map(|i| i.to_string())
+                .collect();
+            assert_eq!(ids, expected);
+            // Count SQLite instructions, not wall time. Even one pass over
+            // 4,096 keys would exceed this deliberately generous budget.
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 4096, "{owner}: {steps} SQLite steps");
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_pages_match_enqueued_attempts_across_statuses_and_id_reuse() {
+        let dir = test_dir();
+        let rare = "x' OR 1=1 --";
+        for id in [rare, "hot"] {
+            save_automation(&dir, automation(id, 1, true), at(12, 0)).unwrap();
+        }
+        let mut expected = Vec::new();
+        for minute in 1..=28 {
+            let now = at(12, minute);
+            scan_due(&dir, now, 4).unwrap();
+            while let Some(claim) = start_next(&dir, || now).unwrap() {
+                let unknown = claim.automation.id == rare && minute % 2 == 1;
+                let outcome = if unknown {
+                    AttemptOutcome::Indeterminate
+                } else {
+                    AttemptOutcome::Completed
+                };
+                finish_attempt(&dir, &claim, outcome, now).unwrap();
+                expected.push((claim.occurrence_id, claim.automation.id, unknown));
+            }
+            if minute == 24 {
+                delete_automation(&dir, rare).unwrap();
+            } else if minute == 27 {
+                save_automation(&dir, automation(rare, 1, true), now).unwrap();
+            }
+        }
+        for scope in [None, Some(rare), Some("hot"), Some("missing")] {
+            for review in [false, true] {
+                let matches = |id: &str| scope.is_none_or(|owner| owner == id);
+                let ids: Vec<_> = expected
+                    .iter()
+                    .rev()
+                    .filter(|(_, id, unknown)| matches(id) && (!review || *unknown))
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                let mut cursor = None;
+                let mut seen = Vec::new();
+                loop {
+                    let page = list_attempts(&dir, scope, cursor.as_deref(), review).unwrap();
+                    assert_eq!(
+                        page.has_unknown,
+                        expected
+                            .iter()
+                            .any(|(_, id, unknown)| matches(id) && *unknown)
+                    );
+                    seen.extend(page.items.into_iter().map(|row| row.id));
+                    assert_eq!(page.next_before.is_some(), seen.len() < ids.len());
+                    cursor = page.next_before;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(seen, ids);
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

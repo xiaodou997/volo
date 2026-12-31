@@ -171,6 +171,44 @@ This increment does not delete journal entries, alter the schema, expose
 tool data, or add background polling. Retention and further reconciliation
 remain separate work; unknown outcomes must not be silently discarded.
 
+### Journal reads with long histories
+
+The optional-owner predicate used to scan unrelated attempts. Simply
+using equality can instead sort the entire selected history: the existing
+owner index orders by owner, **status**, then rowid. For one owner, merge
+the six ordered status streams up to the eleventh rowid (ten rows and
+one lookahead). Fetch definitions only for those keys. The global review
+filter still visits indeterminate keys, but now sorts keys rather than
+fetching all their definitions. The unknown indicator covers the entire
+scope, not just the current page. No new index, migration or scheduler
+write is required.
+
+Isolated Linux release comparison against `1f8fd33`, bundled SQLite
+3.46.0, files on tmpfs. Insert 100,000 synthetic records in time order,
+the first 15 for one owner and the rest for another. Every 401st record
+is indeterminate; among the rest, multiples of 13 failed, then multiples
+of 53 cancelled; all others completed. Copy the closed database. Alternate
+versions, discarding three warmups per case. Times include open, first
+page, scope indicator and JSON serialization. Medians across five rounds
+of 31 samples each, nearest-rank p95 within each round, in milliseconds:
+
+| Scope | Previous p50 / p95 | New p50 / p95 |
+| --- | ---: | ---: |
+| First owner | 17.278 / 28.461 | 0.394 / 1.102 |
+| Missing owner | 18.358 / 30.949 | 0.354 / 1.577 |
+| Recent owner | 0.108 / 0.310 | 0.199 / 0.306 |
+| Recent owner, indeterminate | 1.960 / 6.901 | 0.254 / 0.982 |
+| All indeterminate | 1.728 / 5.004 | 0.371 / 1.469 |
+| All attempts | 0.111 / 0.408 | 0.131 / 0.731 |
+
+This trades some fixed work on already-local pages for bounded owner
+lookups. It is not a general speedup or a measurement of a device, UI,
+or workflow. To check for a scan regression without timing thresholds,
+run `cargo test --locked --lib owner_page_does_not_walk` in `src-tauri`.
+The fixture checks exact order and SQLite instruction counts for a rare,
+frequent and absent owner. The adjacent paging test exercises all scopes,
+including deletion and reuse of an ID.
+
 ## Validation
 
 Run storage regressions on Linux, macOS and Windows. They include real
