@@ -53,25 +53,22 @@ pub(super) fn parse_tools_list(result: &Value) -> Vec<McpToolInfo> {
 }
 
 /// 从 tools/call 的 result 提取 text 类型 content 拼接；isError 为 true 时返回 Err。
-pub(super) fn extract_tool_text(result: &Value, name: &str) -> Result<Value> {
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|content| {
-            content
-                .iter()
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-
-    if result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+fn extract_tool_text(result: &Value, name: &str) -> Result<Value> {
+    // Empty and non-text content are legal. Don't turn missing content
+    // or a malformed error flag into an empty success or a retry.
+    let invalid = || VoloError::OutcomeUnknown("MCP 工具结果格式无效".into());
+    let is_error = match result.get("isError") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+    };
+    let mut parts = Vec::new();
+    for item in result["content"].as_array().ok_or_else(invalid)? {
+        if item["type"].as_str().ok_or_else(invalid)? == "text" {
+            parts.push(item["text"].as_str().ok_or_else(invalid)?);
+        }
+    }
+    let text = parts.join("\n");
+    if is_error {
         return Err(VoloError::Other(format!(
             "MCP 工具 {} 执行失败: {}",
             name, text
@@ -80,27 +77,69 @@ pub(super) fn extract_tool_text(result: &Value, name: &str) -> Result<Value> {
     Ok(Value::String(text))
 }
 
-/// 从 SSE 响应体中逐帧解析 data 行，找与请求 id 匹配的 JSON-RPC 响应。
-pub(super) fn parse_sse_response(body: &str, id: u64) -> Result<Value> {
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if msg.get("id").and_then(Value::as_u64) == Some(id) {
-            return rpc_outcome(&msg);
-        }
+/// Both transports have already matched the response ID. Only an explicit
+/// rejection may take the ordinary (potentially retryable) error path.
+pub(super) fn tool_reply(msg: &Value, name: &str) -> Result<Value> {
+    if msg["jsonrpc"] != "2.0" {
+        return Err(VoloError::OutcomeUnknown("MCP 工具响应版本无效".into()));
     }
-    Err(VoloError::Other(format!(
-        "MCP SSE 响应中没有 id={} 的响应",
-        id
-    )))
+    match (msg.get("result"), msg.get("error")) {
+        (Some(result), None) => extract_tool_text(result, name),
+        (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
+            rpc_outcome(msg)
+        }
+        _ => Err(VoloError::OutcomeUnknown("MCP 工具响应缺少明确结果".into())),
+    }
+}
+
+pub(super) fn matches_response(msg: &Value, id: u64) -> bool {
+    msg.get("method").is_none() && msg["id"].as_u64() == Some(id)
+}
+
+/// Consume complete SSE events, not individual lines or HTTP chunks.
+/// Stop on the reply even if the peer leaves the stream open.
+#[derive(Default)]
+pub(super) struct SseReply {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    after_cr: bool,
+}
+
+impl SseReply {
+    pub(super) fn push(&mut self, chunk: &[u8], id: u64) -> Option<Value> {
+        for &byte in chunk {
+            let crlf = self.after_cr && byte == b'\n';
+            self.after_cr = byte == b'\r';
+            if crlf {
+                continue;
+            }
+            if !matches!(byte, b'\r' | b'\n') {
+                self.line.push(byte);
+                continue;
+            }
+            if self.line.is_empty() {
+                if self.data.is_empty() {
+                    continue;
+                }
+                let event = serde_json::from_slice::<Value>(&self.data);
+                self.data.clear();
+                if let Some(msg) = event.ok().filter(|msg| matches_response(msg, id)) {
+                    return Some(msg);
+                }
+            } else {
+                let line = self
+                    .line
+                    .strip_prefix(b"\xef\xbb\xbf")
+                    .unwrap_or(&self.line);
+                if let Some(data) = line.strip_prefix(b"data:") {
+                    self.data.extend_from_slice(data);
+                    self.data.push(b'\n');
+                }
+                self.line.clear();
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -173,7 +212,45 @@ mod tests {
                     data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"skip\":true}}\n\
                     \n\
                     data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
-        assert_eq!(parse_sse_response(body, 2).unwrap(), json!({ "ok": true }));
-        assert!(parse_sse_response(body, 99).is_err());
+        let msg = SseReply::default().push(body.as_bytes(), 2).unwrap();
+        assert_eq!(rpc_outcome(&msg).unwrap(), json!({ "ok": true }));
+        assert!(SseReply::default().push(body.as_bytes(), 99).is_none());
+    }
+
+    #[test]
+    fn sse_matches_whole_events_across_every_byte_boundary() {
+        let stream = concat!(
+            "\u{feff}: keepalive\r\n\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\r\n",
+            "data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"完成\"}]}}\r\n"
+        );
+        let mut parser = SseReply::default();
+        for byte in stream.as_bytes() {
+            assert!(parser.push(&[*byte], 2).is_none());
+        }
+        // A complete JSON line without a terminating blank line is not an event.
+        let msg = parser.push(b"\r\n", 2).unwrap();
+        assert_eq!(tool_reply(&msg, "ping").unwrap(), json!("完成"));
+    }
+
+    #[test]
+    fn tool_reply_distinguishes_empty_content_from_an_incomplete_receipt() {
+        let empty = json!({"jsonrpc":"2.0","result":{"content":[]}});
+        assert_eq!(tool_reply(&empty, "ping").unwrap(), json!(""));
+        for msg in [
+            json!({"jsonrpc":"1.0","result":{"content":[]}}),
+            json!({"jsonrpc":"2.0","result":{}}),
+            json!({"jsonrpc":"2.0","result":{"content":"bad"}}),
+            json!({"jsonrpc":"2.0","result":{"content":[],"isError":"false"}}),
+            json!({"jsonrpc":"2.0","result":{"content":[{"type":"text"}]}}),
+            json!({"jsonrpc":"2.0","error":{"code":"-1","message":"bad"}}),
+            json!({"jsonrpc":"2.0","error":{"code":-1,"message":"bad"},"result":{"content":[]}}),
+        ] {
+            assert!(matches!(
+                tool_reply(&msg, "ping"),
+                Err(VoloError::OutcomeUnknown(_))
+            ));
+        }
     }
 }

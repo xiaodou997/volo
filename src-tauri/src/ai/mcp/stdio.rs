@@ -12,9 +12,7 @@ use tracing::warn;
 
 use crate::error::{Result, VoloError};
 
-use super::protocol::{
-    extract_tool_text, parse_tools_list, rpc_outcome, McpToolInfo, PROTOCOL_VERSION,
-};
+use super::protocol::{parse_tools_list, rpc_outcome, tool_reply, McpToolInfo, PROTOCOL_VERSION};
 use super::{CALL_TIMEOUT, CONNECT_TIMEOUT};
 
 #[derive(Default)]
@@ -185,15 +183,7 @@ where
                 error
             }
         })?;
-        // Only a matched, unambiguous reply may report a definitive error.
-        // In particular, an ID alone must not turn into an empty success.
-        match (msg.get("result"), msg.get("error")) {
-            (Some(result), None) if result.is_object() => extract_tool_text(result, name),
-            (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
-                rpc_outcome(&msg)
-            }
-            _ => Err(VoloError::OutcomeUnknown("MCP 工具响应缺少明确结果".into())),
-        }
+        tool_reply(&msg, name)
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -372,6 +362,7 @@ mod tests {
             json!({"result":{}, "error":{"code":-32603, "message":"ambiguous"}}),
         ] {
             let respond = async {
+                msg["jsonrpc"] = json!("2.0");
                 msg["id"] = next(&mut lines).await["id"].clone();
                 writer
                     .write_all(format!("{msg}\n").as_bytes())
