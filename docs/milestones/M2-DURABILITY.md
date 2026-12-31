@@ -39,9 +39,13 @@ are controlled regression fixtures, not reported production incidents.
   be subject to its configured retry policy.
 - The existing wake policy remains one catch-up occurrence, skipping
   intervening slots (12:15 due, 12:47 scan, label 12:15, next 13:00).
-  Regular occurrences supersede stale retry intents; retries do not cross
-  the next regular schedule. An already-durable pending attempt is not
-  silently discarded just because the app was asleep.
+  At the next regular deadline, an unstarted retry expires, whether still
+  an intent or already queued. The scan cancels a pending retry and stages
+  its normal replacement atomically. A worker rechecks the deadline at
+  admission, so waiting for capacity cannot start a stale retry between
+  scans. A pending *normal* occurrence keeps its identity across sleep.
+  Work admitted before the deadline can finish; the next occurrence
+  cannot overlap it. Interrupted running retries become indeterminate.
 
 ## Upgrade and rollback
 
@@ -76,7 +80,11 @@ Run storage regressions on Linux, macOS and Windows. They include real
 disposable SQLite transactions with injected SQL failures, migration
 corruption/interruption, independent opens, compare-and-set, generation/ABA,
 retry lineage, and a child test process that exits without Rust cleanup
-before/after the running transition. No real external effects or production
+before/after the running transition. The retry boundary fixture fails at
+12:15, stages a retry at 12:16, reopens at 12:31 and expects just the 12:30
+regular occurrence. Controls cover an unstaged intent, a busy worker at
+12:30, rollback on replacement failure and an already-running retry.
+No real external effects or production
 profile are involved. Existing M1 and scheduler smoke workflows call the
 same durable begin/finish boundaries. Physical install, real sleep/wake,
 OS authorization, signed release, load/fairness and end-to-end migration

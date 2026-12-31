@@ -418,14 +418,28 @@ pub fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAu
         if !record.automation.enabled {
             continue;
         }
-        // Never stage a second occurrence while this automation still has
-        // pending/running work, even if the definition was edited.
-        let busy: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE automation_id=?1 AND status IN ('pending','running'))",
-            [&record.automation.id],|r|r.get(0))?;
+        let next_run = record.parsed_next_run()?;
+        // A retry cannot outlive its window just because a previous scan
+        // staged it. Cancel it in the same transaction as its replacement.
+        // A normal pending occurrence and any running attempt keep priority.
+        if next_run.is_some_and(|t| is_due(t, now)) {
+            tx.execute(
+                "UPDATE attempts SET status='cancelled'
+                 WHERE automation_id=?1 AND generation=?2 AND status='pending' AND attempt>0",
+                params![record.automation.id, generation],
+            )?;
+        }
+        // Running work blocks even a new generation of the same automation.
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts
+             WHERE automation_id=?1 AND status IN ('pending','running'))",
+            [&record.automation.id],
+            |r| r.get(0),
+        )?;
         if busy {
             continue;
         }
-        let Some(scheduled_for) = record.parsed_next_run()? else {
+        let Some(scheduled_for) = next_run else {
             record.next_run_at = Some(format_time(initial_next_run(
                 &record.automation.trigger,
                 now,
@@ -487,12 +501,36 @@ pub fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAu
 }
 
 pub(crate) fn begin_attempt(dir: &Path, claim: &DueAutomation) -> Result<bool> {
-    let db = open_store(dir)?;
-    Ok(db.execute(
+    begin_attempt_with_clock(dir, claim, Utc::now)
+}
+
+fn begin_attempt_with_clock(
+    dir: &Path,
+    claim: &DueAutomation,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<bool> {
+    let mut db = open_store(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A retry may have waited for a worker since the last scan. Recheck
+    // after taking the write lock, not at scan time. Leave an expired retry
+    // pending for the scanner to replace atomically; never run its effects.
+    if claim.retry_attempt.is_some() {
+        let Some((record, generation)) = read_record(&tx, &claim.automation.id)? else {
+            return Ok(false);
+        };
+        if generation != claim.generation
+            || record.parsed_next_run()?.is_none_or(|t| is_due(t, now()))
+        {
+            return Ok(false);
+        }
+    }
+    let started = tx.execute(
         "UPDATE attempts SET status='running' WHERE id=?1 AND status='pending'
         AND EXISTS(SELECT 1 FROM automations WHERE id=?2 AND generation=?3)",
         params![claim.occurrence_id, claim.automation.id, claim.generation],
-    )? == 1)
+    )? == 1;
+    tx.commit()?;
+    Ok(started)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -615,7 +653,7 @@ mod tests {
         now: DateTime<Utc>,
     ) -> Result<Option<AutomationRecord>> {
         // Most tests exercise the full pending → running → failed transition.
-        assert!(begin_attempt(dir, claim)?);
+        assert!(begin_attempt_with_clock(dir, claim, || now)?);
         finish_attempt(dir, claim, AttemptOutcome::Failed, now)
     }
 
@@ -815,6 +853,120 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn stage_retry(dir: &Path) -> DueAutomation {
+        save_automation(dir, retry_automation("job", 15, 2, 1), at(12, 0)).unwrap();
+        let first = claim_due_automations(dir, at(12, 15)).unwrap().remove(0);
+        fail_attempt(dir, &first, at(12, 15)).unwrap().unwrap();
+        let retry = claim_due_automations(dir, at(12, 16)).unwrap().remove(0);
+        assert_eq!(retry.retry_attempt, Some(1));
+        assert_eq!(retry.scheduled_for, at(12, 15));
+        retry
+    }
+
+    fn attempt_status(dir: &Path, claim: &DueAutomation) -> String {
+        open_store(dir)
+            .unwrap()
+            .query_row(
+                "SELECT status FROM attempts WHERE id=?1",
+                [&claim.occurrence_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn restart_supersedes_pending_retry_only_when_regular_is_due() {
+        let dir = test_dir();
+        let owner = try_scheduler_lock(&dir).unwrap();
+        let retry = stage_retry(&dir);
+        assert_eq!(
+            claim_due_automations(&dir, at(12, 29)).unwrap(),
+            vec![retry.clone()]
+        );
+        drop(owner);
+
+        let owner = try_scheduler_lock(&dir).unwrap();
+        assert_eq!(recover_interrupted(&dir).unwrap(), 0);
+        let resumed = claim_due_automations(&dir, at(12, 31)).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].retry_attempt, None);
+        assert_eq!(resumed[0].scheduled_for, at(12, 30));
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        assert!(!begin_attempt_with_clock(&dir, &retry, || at(12, 31)).unwrap());
+        assert_eq!(
+            list_automations(&dir).unwrap()[0]
+                .parsed_next_run()
+                .unwrap(),
+            Some(at(12, 45))
+        );
+        // A normal pending occurrence still survives a later schedule boundary.
+        assert_eq!(claim_due_automations(&dir, at(12, 47)).unwrap(), resumed);
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_pending_retry_rolls_back_if_regular_enqueue_fails() {
+        let dir = test_dir();
+        let retry = stage_retry(&dir);
+        let db = open_store(&dir).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_regular BEFORE INSERT ON attempts
+            WHEN NEW.attempt=0 BEGIN SELECT RAISE(ABORT,'regular enqueue failure'); END",
+        )
+        .unwrap();
+        assert!(claim_due_automations(&dir, at(12, 30)).is_err());
+        assert_eq!(attempt_status(&dir, &retry), "pending");
+        assert_eq!(
+            list_automations(&dir).unwrap()[0]
+                .parsed_next_run()
+                .unwrap(),
+            Some(at(12, 30))
+        );
+        db.execute_batch("DROP TRIGGER reject_regular").unwrap();
+        drop(db);
+        let resumed = claim_due_automations(&dir, at(12, 30)).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].scheduled_for, at(12, 30));
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_waiting_for_worker_cannot_start_at_regular_deadline() {
+        let dir = test_dir();
+        let retry = stage_retry(&dir);
+        // No intervening scan: all workers were busy from 12:16 to 12:30.
+        assert!(!begin_attempt_with_clock(&dir, &retry, || at(12, 30)).unwrap());
+        assert_eq!(attempt_status(&dir, &retry), "pending");
+        let normal = claim_due_automations(&dir, at(12, 30)).unwrap().remove(0);
+        assert_eq!(normal.retry_attempt, None);
+        assert_eq!(normal.scheduled_for, at(12, 30));
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        assert!(begin_attempt(&dir, &normal).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn running_retry_blocks_regular_until_recovery_and_is_never_replayed() {
+        let dir = test_dir();
+        let owner = try_scheduler_lock(&dir).unwrap();
+        let retry = stage_retry(&dir);
+        assert!(begin_attempt_with_clock(&dir, &retry, || at(12, 29)).unwrap());
+        assert!(claim_due_automations(&dir, at(12, 30)).unwrap().is_empty());
+        assert_eq!(attempt_status(&dir, &retry), "running");
+        drop(owner);
+        let owner = try_scheduler_lock(&dir).unwrap();
+        assert_eq!(recover_interrupted(&dir).unwrap(), 1);
+        let resumed = claim_due_automations(&dir, at(12, 31)).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].scheduled_for, at(12, 30));
+        assert_eq!(resumed[0].retry_attempt, None);
+        assert_eq!(attempt_status(&dir, &retry), "indeterminate");
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn stale_execution_cannot_attach_retry_to_an_edited_definition() {
         let dir = test_dir();
@@ -872,17 +1024,8 @@ mod tests {
         assert_eq!(recover_interrupted(&dir).unwrap(), 1);
         assert!(claim_due_automations(&dir, at(12, 16)).unwrap().is_empty());
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
-        let db = open_store(&dir).unwrap();
-        let status: String = db
-            .query_row(
-                "SELECT status FROM attempts WHERE id=?1",
-                [&claim.occurrence_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "indeterminate");
+        assert_eq!(attempt_status(&dir, &claim), "indeterminate");
         assert!(finish_attempt(&dir, &claim, AttemptOutcome::Completed, at(12, 17)).is_err());
-        drop(db);
         drop(_owner);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -926,14 +1069,7 @@ mod tests {
         )
         .unwrap();
         assert!(finish_attempt(&dir, &claim, AttemptOutcome::Failed, at(12, 15)).is_err());
-        let status: String = db
-            .query_row(
-                "SELECT status FROM attempts WHERE id=?1",
-                [&claim.occurrence_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "running");
+        assert_eq!(attempt_status(&dir, &claim), "running");
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
         db.execute_batch("DROP TRIGGER inject_failure").unwrap();
         assert!(
