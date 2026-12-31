@@ -11,6 +11,7 @@ const filter = computed(() => onlyCurrent.value ? props.selectedId || null : nul
 const cursors = ref<(string | null)[]>([null]);
 const loading = ref(false);
 const cancelling = ref(false);
+defineExpose({ cancelling });
 const notice = ref('');
 const error = ref('');
 const confirmId = ref('');
@@ -90,7 +91,7 @@ async function cancel(item: AutomationAttempt) {
         <article v-for="item in page.items" :key="item.id">
           <div class="line">
             <strong>{{ item.automationId }}</strong>
-            <span :class="['badge', item.status]">{{ attemptLabel(item.status) }}</span>
+            <span :class="['badge', item.status]">{{ attemptLabel(item) }}</span>
           </div>
           <p>{{ item.workflowId }} · {{ item.attempt ? '第 ' + item.attempt + ' 次重试' : '正常调度' }}</p>
           <p v-if="item.attempt && item.scheduledFor === item.dueAt">旧记录未提供原计划时间</p>
@@ -103,11 +104,13 @@ async function cancel(item: AutomationAttempt) {
           </details>
           <template v-if="item.status === 'pending'">
             <div v-if="confirmId === item.id" class="tools">
-              <p>只取消这一次，保留后续计划？</p>
+              <p>{{ item.attempt ? '取消这次重试？下次正常调度不受影响。' : '只取消这一次，保留后续计划？' }}</p>
               <button :disabled="cancelling" @click="confirmId = ''">返回</button>
               <button class="danger" :disabled="cancelling" @click="cancel(item)">确认取消</button>
             </div>
-            <button v-else :disabled="cancelling" @click="confirmId = item.id">取消本次排队</button>
+            <button v-else :disabled="cancelling" @click="confirmId = item.id">
+              {{ item.attempt ? '取消本次重试' : '取消本次排队' }}
+            </button>
           </template>
         </article>
       </div>

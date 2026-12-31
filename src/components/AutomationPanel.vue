@@ -23,6 +23,8 @@ const props = defineProps<{
 }>();
 
 const showJournal = ref(false);
+const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
+const overviewError = ref(false);
 const records = shallowRef<AutomationRecord[]>([]);
 const selectedAutomationId = ref('');
 const id = ref('');
@@ -162,6 +164,7 @@ async function refreshPreflight() {
 
 async function refreshAutomations(selectId?: string) {
   const items = await invoke<AutomationRecord[]>('automation_list');
+  overviewError.value = false;
   records.value = items;
 
   if (selectId && items.some((item) => item.id === selectId)) {
@@ -172,6 +175,25 @@ async function refreshAutomations(selectId?: string) {
     !items.some((item) => item.id === selectedAutomationId.value)
   ) {
     selectedAutomationId.value = '';
+  }
+}
+
+function toggleJournal() {
+  if (busy.value || journal.value?.cancelling) return;
+  showJournal.value = !showJournal.value;
+  if (!showJournal.value) void refreshOverview();
+}
+
+async function refreshOverview() {
+  if (busy.value) return;
+  // Reload runtime state, not the editor: the user may have an unsaved draft.
+  busy.value = true;
+  try {
+    await refreshAutomations();
+  } catch {
+    overviewError.value = true;
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -310,9 +332,7 @@ watch(
 
 
 onMounted(() => {
-  void refreshAutomations().catch((value) => {
-    error.value = errorText(value);
-  });
+  void refreshOverview();
   void refreshNotifyStatus();
 });
 </script>
@@ -543,11 +563,16 @@ onMounted(() => {
           <strong>{{ showJournal ? '调度记录' : '调度概览' }}</strong>
           <span v-if="!showJournal">{{ records.length }} 个任务</span>
         </div>
-        <button class="ghost-btn" @click="showJournal = !showJournal">
+        <button class="ghost-btn" :disabled="busy || journal?.cancelling" @click="toggleJournal">
           {{ showJournal ? '返回概览' : '查看记录' }}
         </button>
       </div>
-      <AutomationJournal v-if="showJournal" :selected-id="selectedRecord?.id" />
+      <AutomationJournal v-if="showJournal" ref="journal" :selected-id="selectedRecord?.id" />
+      <p v-else-if="busy" role="status">正在更新调度概览…</p>
+      <p v-else-if="overviewError" role="alert">
+        未能更新概览，请重新读取调度状态。
+        <button class="ghost-btn" @click="refreshOverview">重新读取</button>
+      </p>
       <div v-else class="overview-content">
         <article v-if="selectedRecord" class="scheduler-card">
           <div class="scheduler-heading">
@@ -590,7 +615,7 @@ onMounted(() => {
             <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
             <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
             <li>自动重试默认关闭。开启后，只重试明确失败的任务，且失败前的步骤须全部是内置只读操作。重试不会跨过下次调度。</li>
-            <li>调度记录展示排队与执行状态；工作流步骤详情可在「最近运行」中查看。</li>
+            <li>在「查看记录」中可取消尚未开始的重试，不影响下次正常调度。步骤详情见「最近运行」。</li>
           </ul>
         </div>
 

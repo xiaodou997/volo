@@ -215,9 +215,9 @@ export interface AutomationAttemptPage {
   hasUnknown: boolean;
 }
 
-export function attemptLabel(status: AutomationAttempt['status']): string {
+export function attemptLabel({ status, attempt }: Pick<AutomationAttempt, 'status' | 'attempt'>): string {
   switch (status) {
-    case 'pending': return '排队中';
+    case 'pending': return attempt > 0 ? '等待重试' : '排队中';
     case 'running': return '已开始';
     case 'completed': return '执行完成';
     case 'failed': return '执行失败';
