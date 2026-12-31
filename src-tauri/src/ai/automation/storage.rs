@@ -806,7 +806,8 @@ fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAutoma
 
 #[cfg(test)]
 fn begin_attempt(dir: &Path, claim: &DueAutomation) -> Result<bool> {
-    begin_attempt_with_clock(dir, claim, Utc::now)
+    // Normal on-time fixtures use the same synthetic clock as the scan.
+    begin_attempt_with_clock(dir, claim, || claim.scheduled_for)
 }
 
 #[cfg(test)]
@@ -827,24 +828,39 @@ fn mark_running(
     claim: &DueAutomation,
     now: impl FnOnce() -> DateTime<Utc>,
 ) -> Result<bool> {
-    // A retry may have waited for a worker since the last scan. Recheck
-    // after taking the write lock, not at scan time. Leave an expired retry
-    // pending for the scanner to replace atomically; never run its effects.
-    if claim.retry_attempt.is_some() {
-        let Some((record, generation)) = read_record(tx, &claim.automation.id)? else {
-            return Ok(false);
-        };
-        if generation != claim.generation
-            || record.parsed_next_run()?.is_none_or(|t| is_due(t, now()))
-        {
-            return Ok(false);
-        }
+    // A worker can take a queued attempt before the first scan after wake.
+    // Read the actual next deadline under the same writer lock as admission.
+    let Some((mut record, generation)) = read_record(tx, &claim.automation.id)? else {
+        return Ok(false);
+    };
+    if generation != claim.generation || !record.automation.enabled {
+        return Ok(false);
     }
-    Ok(tx.execute(
+    let Some(next) = record.parsed_next_run()? else {
+        return Ok(false);
+    };
+    let now = now();
+    let missed = is_due(next, now);
+    if missed && claim.retry_attempt.is_some() {
+        // Leave the expired retry pending for the scanner to replace atomically.
+        return Ok(false);
+    }
+    let started = tx.execute(
         "UPDATE attempts SET status='running' WHERE id=?1 AND status='pending'
-        AND EXISTS(SELECT 1 FROM automations WHERE id=?2 AND generation=?3)",
+        AND automation_id=?2 AND generation=?3",
         params![claim.occurrence_id, claim.automation.id, claim.generation],
-    )? == 1)
+    )? == 1;
+    if started && missed {
+        // The pending regular occurrence is the one catch-up. Keep its ID
+        // and planned time. Skip only slots missed BEFORE execution starts.
+        record.next_run_at = Some(format_time(advance_next_run(
+            &record.automation.trigger,
+            next,
+            now,
+        )?));
+        put_record(tx, &record, &generation)?;
+    }
+    Ok(started)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1127,6 +1143,119 @@ mod tests {
                 .unwrap(),
             Some(at(13, 0))
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_normal_coalesces_missed_slots_at_admission_with_or_without_rescan() {
+        for (now, next) in [
+            (at(12, 29), at(12, 30)),
+            (at(12, 30), at(12, 45)),
+            (at(12, 47), at(13, 0)),
+        ] {
+            for rescan in [false, true] {
+                let dir = test_dir();
+                save_automation(&dir, automation("job", 15, true), at(12, 0)).unwrap();
+                let original = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+                if rescan {
+                    assert_eq!(scan_due(&dir, now, 4).unwrap(), 1);
+                }
+                let claim = start_next(&dir, || now).unwrap().unwrap();
+                assert_eq!(claim, original);
+                finish_attempt(&dir, &claim, AttemptOutcome::Completed, now).unwrap();
+
+                let again = now + Duration::seconds(15);
+                assert_eq!(scan_due(&dir, again, 4).unwrap(), 0);
+                assert_eq!(
+                    list_automations(&dir).unwrap()[0]
+                        .parsed_next_run()
+                        .unwrap(),
+                    Some(next)
+                );
+                assert_eq!(scan_due(&dir, next, 4).unwrap(), 1);
+                assert_eq!(
+                    start_next(&dir, || next).unwrap().unwrap().scheduled_for,
+                    next
+                );
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn pending_daily_keeps_its_identity_and_skips_days_spent_waiting() {
+        let dir = test_dir();
+        let mut job = automation("daily", 1, true);
+        job.trigger = AutomationTrigger::Daily {
+            hour: 9,
+            minute: 30,
+        };
+        let plan = save_automation(&dir, job, at(12, 0)).unwrap();
+        let due = plan.parsed_next_run().unwrap().unwrap();
+        let original = claim_due_automations(&dir, due).unwrap().remove(0);
+        let wake = due + Duration::days(3) + Duration::hours(3);
+        let next = initial_next_run(&plan.automation.trigger, wake).unwrap();
+        assert_eq!(start_next(&dir, || wake).unwrap(), Some(original.clone()));
+        // A crash after admission must not cause another catch-up or replay.
+        assert_eq!(recover_interrupted(&dir).unwrap(), 1);
+        assert_eq!(attempt_status(&dir, &original), "indeterminate");
+        assert_eq!(scan_due(&dir, wake, 4).unwrap(), 0);
+        assert_eq!(
+            claim_due_automations(&dir, next).unwrap()[0].scheduled_for,
+            next
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_admission_and_cadence_commit_together_only_on_a_winning_claim() {
+        let dir = test_dir();
+        save_automation(&dir, automation("job", 15, true), at(12, 0)).unwrap();
+        let claim = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+        let db = open_store(&dir).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON automations
+             BEGIN SELECT RAISE(ABORT, 'cadence write failed'); END",
+        )
+        .unwrap();
+        assert!(start_next(&dir, || at(12, 47)).is_err());
+        assert_eq!(attempt_status(&dir, &claim), "pending");
+        assert_eq!(
+            list_automations(&dir).unwrap()[0]
+                .parsed_next_run()
+                .unwrap(),
+            Some(at(12, 30))
+        );
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        drop(db);
+        assert_eq!(
+            start_next(&dir, || at(12, 47)).unwrap(),
+            Some(claim.clone())
+        );
+        // Neither a stale second admission nor a long execution consumes 13:00.
+        assert!(!begin_attempt_with_clock(&dir, &claim, || at(13, 1)).unwrap());
+        finish_attempt(&dir, &claim, AttemptOutcome::Completed, at(13, 2)).unwrap();
+        assert_eq!(
+            claim_due_automations(&dir, at(13, 3)).unwrap()[0].scheduled_for,
+            at(13, 0)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_regular_failure_preserves_retry_lineage_and_new_deadline() {
+        let dir = test_dir();
+        save_automation(&dir, retry_automation("job", 15, 2, 1), at(12, 0)).unwrap();
+        let original = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+        fail_attempt(&dir, &original, at(12, 47)).unwrap().unwrap();
+        let retry = claim_due_automations(&dir, at(12, 48)).unwrap().remove(0);
+        assert_eq!(retry.retry_attempt, Some(1));
+        assert_eq!(retry.scheduled_for, original.scheduled_for);
+        assert!(start_next(&dir, || at(13, 0)).unwrap().is_none());
+        let regular = claim_due_automations(&dir, at(13, 0)).unwrap().remove(0);
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        assert_eq!(regular.scheduled_for, at(13, 0));
+        assert_eq!(regular.retry_attempt, None);
         fs::remove_dir_all(dir).unwrap();
     }
 

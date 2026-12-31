@@ -46,7 +46,14 @@ are controlled regression fixtures, not reported production incidents.
   an intent or already queued. The scan cancels a pending retry and stages
   its normal replacement atomically. A worker rechecks the deadline at
   admission, so waiting for capacity cannot start a stale retry between
-  scans. A pending *normal* occurrence keeps its identity across sleep.
+  scans. A pending *normal* occurrence keeps its identity across sleep
+  or a long wait for capacity. It counts as the one catch-up even if a
+  worker starts it before the scanner runs again. Admission advances any
+  already-due next deadline in the same transaction as the running state.
+  For example, a 12:15 job queued before sleep and started at 12:47
+  retains its 12:15 label and is next due at 13:00, not 12:30. A failed
+  schedule write leaves that job pending, with no effects started.
+  Deadlines crossed **during** execution are not skipped at completion.
   Work admitted before the deadline can finish; the next occurrence
   cannot overlap it. Interrupted running retries become indeterminate.
 
