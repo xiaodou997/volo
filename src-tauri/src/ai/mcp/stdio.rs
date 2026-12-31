@@ -17,13 +17,34 @@ use super::protocol::{
 };
 use super::{CALL_TIMEOUT, CONNECT_TIMEOUT};
 
+#[derive(Default)]
+struct Replies {
+    closed: bool,
+    waiting: HashMap<u64, oneshot::Sender<Value>>,
+}
+
+// Removing on normal response alone leaks a sender when a caller times
+// out or drops its future and the server never replies.
+struct Pending<'a> {
+    replies: &'a Mutex<Replies>,
+    id: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut replies) = self.replies.lock() {
+            replies.waiting.remove(&self.id);
+        }
+    }
+}
+
 /// 一条 MCP stdio 连接：写端 + pending 分发表；读端由后台 task 消费。
 ///
 /// 泛型化以便测试用 tokio::io::duplex 模拟 server；R 只出现在 connect 参数里，
 /// 经 PhantomData<fn() -> R> 保留类型信息（不影响 Send/Sync 自动推导）。
 pub struct McpConnection<R, W> {
-    writer: tokio::sync::Mutex<W>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    writer: tokio::sync::Mutex<Option<W>>,
+    pending: Arc<Mutex<Replies>>,
     next_id: AtomicU64,
     tools: Vec<McpToolInfo>,
     _reader: PhantomData<fn() -> R>,
@@ -56,8 +77,7 @@ where
     }
 
     async fn handshake(reader: R, writer: W) -> Result<Self> {
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(Replies::default()));
 
         // 后台读循环：只分发 response（有 id 且无 method）；
         // server 主动发的 request/notification 忽略。读到 EOF 后 fail 所有 pending。
@@ -80,12 +100,12 @@ where
                         let tx = pending_reader
                             .lock()
                             .ok()
-                            .and_then(|mut pending| pending.remove(&id));
+                            .and_then(|mut pending| pending.waiting.remove(&id));
                         let Some(tx) = tx else {
                             warn!("MCP: 未知响应 id: {}", id);
                             continue;
                         };
-                        let _ = tx.send(rpc_outcome(&msg));
+                        let _ = tx.send(msg);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -96,14 +116,13 @@ where
             }
 
             if let Ok(mut pending) = pending_reader.lock() {
-                for (_, tx) in pending.drain() {
-                    let _ = tx.send(Err(VoloError::Other("MCP 连接已断开".to_string())));
-                }
+                pending.closed = true;
+                pending.waiting.clear();
             }
         });
 
         let conn = Self {
-            writer: tokio::sync::Mutex::new(writer),
+            writer: tokio::sync::Mutex::new(Some(writer)),
             pending,
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
@@ -144,73 +163,249 @@ where
         arguments: Value,
         call_timeout: Duration,
     ) -> Result<Value> {
-        timeout(call_timeout, self.call_tool_inner(name, arguments))
-            .await
-            .map_err(|_| {
-                VoloError::Other(format!(
-                    "MCP 工具 {} 调用超时（{} 秒）",
-                    name,
-                    call_timeout.as_secs()
-                ))
-            })?
-    }
-
-    async fn call_tool_inner(&self, name: &str, arguments: Value) -> Result<Value> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-            )
-            .await?;
-        extract_tool_text(&result, name)
-    }
-
-    /// 发一个 JSON-RPC request 并等响应（按自增 id 匹配）。
-    async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.insert(id, tx);
-        }
-
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
+        // A timeout while queued for the writer is a known non-dispatch.
+        // Once writing starts, losing the reply cannot prove non-execution.
+        let mut started = false;
+        let exchange = self.exchange(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+            Some(&mut started),
+        );
+        let result = timeout(call_timeout, exchange).await.unwrap_or_else(|_| {
+            Err(VoloError::Other(format!(
+                "MCP 工具 {} 调用超时（{} 秒）",
+                name,
+                call_timeout.as_secs()
+            )))
         });
-        if let Err(e) = self.write_line(&msg).await {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
+        let msg = result.map_err(|error| {
+            if started {
+                VoloError::OutcomeUnknown(error.to_string())
+            } else {
+                error
             }
-            return Err(e);
+        })?;
+        // Only a matched, unambiguous reply may report a definitive error.
+        // In particular, an ID alone must not turn into an empty success.
+        match (msg.get("result"), msg.get("error")) {
+            (Some(result), None) if result.is_object() => extract_tool_text(result, name),
+            (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
+                rpc_outcome(&msg)
+            }
+            _ => Err(VoloError::OutcomeUnknown("MCP 工具响应缺少明确结果".into())),
         }
+    }
 
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        rpc_outcome(&self.exchange(method, params, None).await?)
+    }
+
+    // Return the matched envelope. Keep transport failure distinct from
+    // an explicit error until the caller knows whether this was a tool.
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        started: Option<&mut bool>,
+    ) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        });
+        let (tx, rx) = oneshot::channel();
+        let mut writer = self.writer.lock().await;
+        {
+            let mut replies = self
+                .pending
+                .lock()
+                .map_err(|_| VoloError::Other("MCP 连接状态不可用".into()))?;
+            if replies.closed {
+                return Err(VoloError::Other("MCP 连接已断开".into()));
+            }
+            replies.waiting.insert(id, tx);
+        }
+        let _pending = Pending {
+            replies: &self.pending,
+            id,
+        };
+        Self::write_line(&mut writer, &msg, started).await?;
+        drop(writer);
         rx.await
-            .map_err(|_| VoloError::Other("MCP 响应通道已关闭".to_string()))?
+            .map_err(|_| VoloError::Other("MCP 连接已断开".into()))
     }
 
-    /// 发一个 JSON-RPC notification（无 id，无响应）。
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.write_line(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }))
-        .await
+        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let mut writer = self.writer.lock().await;
+        Self::write_line(&mut writer, &msg, None).await
     }
 
-    async fn write_line(&self, msg: &Value) -> Result<()> {
+    async fn write_line(
+        slot: &mut Option<W>,
+        msg: &Value,
+        started: Option<&mut bool>,
+    ) -> Result<()> {
         let mut line = serde_json::to_string(msg)?;
         line.push('\n');
-        let mut writer = self.writer.lock().await;
-        writer.write_all(line.as_bytes()).await?;
+        // A cancelled first write leaves the stream usable. After the
+        // first byte, don't put a truncated frame back into circulation.
+        let writer = slot
+            .as_mut()
+            .ok_or_else(|| VoloError::Other("MCP 写入通道已关闭".into()))?;
+        let written = writer.write(line.as_bytes()).await?;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        if let Some(started) = started {
+            *started = true;
+        }
+        let mut writer = slot.take().expect("writer is exclusively locked");
+        writer.write_all(&line.as_bytes()[written..]).await?;
         writer.flush().await?;
+        *slot = Some(writer);
         Ok(())
     }
 
     /// 已握手拿到的工具列表。
     pub fn tools(&self) -> &[McpToolInfo] {
         &self.tools
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, split, DuplexStream, Lines, ReadHalf, WriteHalf};
+
+    type Client = McpConnection<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+    type Input = Lines<BufReader<ReadHalf<DuplexStream>>>;
+
+    async fn next(input: &mut Input) -> Value {
+        let line = timeout(Duration::from_secs(3), input.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn pair() -> (Arc<Client>, Input, WriteHalf<DuplexStream>) {
+        let (client, server) = duplex(1024);
+        let (rx, tx) = split(client);
+        let (r, mut w) = split(server);
+        let mut lines = BufReader::new(r).lines();
+        let handshake = async {
+            for method in ["initialize", "notifications/initialized", "tools/list"] {
+                let msg = next(&mut lines).await;
+                assert_eq!(msg["method"], method);
+                if let Some(id) = msg.get("id") {
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
+                    w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let (client, ()) = tokio::join!(Client::connect(rx, tx), handshake);
+        (Arc::new(client.unwrap()), lines, w)
+    }
+
+    #[tokio::test]
+    async fn lost_reply_is_unknown_and_late_response_cannot_complete_another_call() {
+        let (client, mut lines, mut writer) = pair().await;
+        let first = client.call_tool_with_timeout("counter", json!({}), Duration::from_millis(50));
+        let (result, request) = tokio::join!(first, next(&mut lines));
+        assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+
+        let respond = async {
+            let second = next(&mut lines).await;
+            assert_ne!(request["id"], second["id"]);
+            for (id, text) in [(&request["id"], "late"), (&second["id"], "current")] {
+                let msg = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}});
+                writer
+                    .write_all(format!("{msg}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (ok, ()) = tokio::join!(client.call_tool("second", json!({})), respond);
+        assert_eq!(ok.unwrap(), json!("current"));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_unregisters_only_its_own_id_and_eof_is_unknown() {
+        let (client, mut lines, mut writer) = pair().await;
+        let spawn = || {
+            let c = client.clone();
+            tokio::spawn(async move { c.call_tool("counter", json!({})).await })
+        };
+        let first = spawn();
+        let _ = next(&mut lines).await;
+        let other = spawn();
+        let other_id = next(&mut lines).await["id"].as_u64().unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        {
+            let pending = client.pending.lock().unwrap();
+            assert_eq!(pending.waiting.len(), 1);
+            assert!(pending.waiting.contains_key(&other_id));
+        }
+        // Closing just the write half of a split duplex stream needs shutdown.
+        writer.shutdown().await.unwrap();
+        assert!(matches!(
+            other.await.unwrap(),
+            Err(VoloError::OutcomeUnknown(_))
+        ));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+        assert!(matches!(
+            client.call_tool("after-eof", json!({})).await,
+            Err(VoloError::Other(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_ack_is_not_a_success_or_a_retryable_error() {
+        let (client, mut lines, mut writer) = pair().await;
+        for mut msg in [
+            json!({}),
+            json!({"error":null}),
+            json!({"result":{}, "error":{"code":-32603, "message":"ambiguous"}}),
+        ] {
+            let respond = async {
+                msg["id"] = next(&mut lines).await["id"].clone();
+                writer
+                    .write_all(format!("{msg}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(client.call_tool("counter", json!({})), respond);
+            assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_queue_timeout_is_unsent_and_partial_lines_are_not_reused() {
+        let (client, _lines, _writer) = pair().await;
+        let short = Duration::from_millis(30);
+        let held = client.writer.lock().await;
+        let err = client
+            .call_tool_with_timeout("queued", json!({}), short)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VoloError::Other(_)));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+        drop(held);
+        // No reader drains the 1 KiB pipe. This JSON line cannot fit.
+        let err = client
+            .call_tool_with_timeout("partial", json!({"body":"x".repeat(4096)}), short)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VoloError::OutcomeUnknown(_)));
+        assert!(client.writer.lock().await.is_none());
+        assert!(matches!(
+            client.call_tool("next", json!({})).await,
+            Err(VoloError::Other(_))
+        ));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
     }
 }
