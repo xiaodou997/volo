@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref, shallowRef } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { useRunHistory } from '../workflow/history';
 import {
   DEFAULT_WORKFLOW_INPUT,
   DEFAULT_WORKFLOW_TEXT,
@@ -25,11 +26,9 @@ const workflowText = ref(DEFAULT_WORKFLOW_TEXT);
 const inputText = ref(DEFAULT_WORKFLOW_INPUT);
 const running = ref(false);
 const storageBusy = ref(false);
-const historyBusy = ref(false);
 const selectedWorkflowId = ref('');
 const storageStatus = ref('');
 const error = ref('');
-const historyError = ref('');
 const resultMode = ref<'current' | 'history'>('current');
 
 // 完整定义、execution 和 history 都按整体值替换，不需要 Vue 深层代理。
@@ -37,7 +36,10 @@ const savedWorkflows = shallowRef<WorkflowDefinition[]>([]);
 const savedOptions = shallowRef<WorkflowOption[]>([]);
 const execution = shallowRef<WorkflowExecution | null>(null);
 const lastWorkflow = shallowRef<WorkflowDefinition | null>(null);
-const runHistory = shallowRef<WorkflowRunRecord[]>([]);
+const { runHistory, historyBusy, historyError, refreshRunHistory } = useRunHistory(
+  () => invoke<WorkflowRunRecord[]>('workflow_list_runs', { workflowId: null }),
+  errorText,
+);
 
 function errorText(value: unknown): string {
   if (value instanceof Error) return value.message;
@@ -77,20 +79,9 @@ async function refreshWorkflows(selectId?: string) {
   }
 }
 
-async function refreshRunHistory() {
-  if (historyBusy.value) return;
-
-  historyBusy.value = true;
-  historyError.value = '';
-  try {
-    runHistory.value = await invoke<WorkflowRunRecord[]>('workflow_list_runs', {
-      workflowId: null,
-    });
-  } catch (value) {
-    historyError.value = errorText(value);
-  } finally {
-    historyBusy.value = false;
-  }
+function openRunHistory() {
+  resultMode.value = 'history';
+  void refreshRunHistory();
 }
 
 function loadSelectedWorkflow() {
@@ -174,8 +165,10 @@ async function runWorkflow() {
   } catch (value) {
     error.value = errorText(value);
   } finally {
-    running.value = false;
-    void refreshRunHistory();
+    if (running.value) {
+      running.value = false;
+      void refreshRunHistory();
+    }
   }
 }
 
@@ -284,7 +277,7 @@ onMounted(() => {
             </button>
             <button
               :class="['result-tab', { active: resultMode === 'history' }]"
-              @click="resultMode = 'history'"
+              @click="openRunHistory"
             >
               最近运行
               <span v-if="runHistory.length" class="tab-count">{{ runHistory.length }}</span>
@@ -296,7 +289,9 @@ onMounted(() => {
           >
             {{ workflowStatusLabel(execution.status) }}
           </span>
-          <span v-else-if="resultMode === 'history'" class="audit-hint">仅审计元数据</span>
+          <span v-else-if="resultMode === 'history'" class="audit-hint" role="status">
+            {{ historyBusy ? '正在更新…' : '仅审计元数据' }}
+          </span>
         </div>
 
         <template v-if="resultMode === 'current'">
@@ -344,7 +339,7 @@ onMounted(() => {
           </div>
         </template>
 
-        <div v-else class="history-content">
+        <div v-else class="history-content" :aria-busy="historyBusy">
           <div v-if="historyError" class="command-error history-error">
             {{ historyError }}
             <button class="inline-retry" :disabled="historyBusy" @click="refreshRunHistory">
@@ -639,6 +634,11 @@ onMounted(() => {
   user-select: text;
 }
 
+.result-header {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
 .result-tabs {
   display: flex;
   align-items: center;
@@ -792,6 +792,10 @@ onMounted(() => {
   background: #d98f18;
 }
 
+.run-dot.stopped {
+  background: var(--text-secondary);
+}
+
 .step-heading {
   min-width: 0;
   flex: 1;
@@ -902,8 +906,10 @@ onMounted(() => {
 
 .run-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
+  overflow-wrap: anywhere;
   margin-top: 6px;
   color: var(--text-tertiary);
   font-size: 10px;
@@ -942,6 +948,7 @@ onMounted(() => {
 
 .run-failure code {
   flex: 0 0 auto;
+  max-width: 50%;
   padding: 1px 4px;
   border-radius: 4px;
   color: var(--danger-color);

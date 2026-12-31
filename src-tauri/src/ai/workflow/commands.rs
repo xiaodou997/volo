@@ -114,11 +114,14 @@ pub fn workflow_delete(app: AppHandle, workflow_id: String) -> Result<()> {
 
 /// 列出最近的 Workflow 执行审计记录；workflow_id 为空时返回所有 Workflow。
 #[tauri::command]
-pub fn workflow_list_runs(
+pub async fn workflow_list_runs(
     app: AppHandle,
     workflow_id: Option<String>,
 ) -> Result<Vec<history::WorkflowRunRecord>> {
-    history::list_runs(&history::workflow_runs_dir(&app)?, workflow_id.as_deref())
+    let dir = history::workflow_runs_dir(&app)?;
+    tokio::task::spawn_blocking(move || history::list_runs(&dir, workflow_id.as_deref()))
+        .await
+        .map_err(|error| VoloError::Other(format!("读取运行记录的任务失败: {error}")))?
 }
 
 /// 前台手动执行一个 Workflow。

@@ -230,17 +230,28 @@ pub fn record_run(dir: &Path, record: &WorkflowRunRecord) -> Result<()> {
     write_record(&dir.join(format!("{}.json", record.id)), &content)
 }
 
+fn retain_newest(records: &mut Vec<WorkflowRunRecord>) {
+    // Stable ordering keeps the first occurrence when both keys are identical.
+    records.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    records.truncate(MAX_LISTED_WORKFLOW_RUNS);
+}
+
 /// 返回最近的执行记录；可按 workflow id 过滤。
 /// 单个损坏记录只 warning + skip，不影响其余历史读取。
 pub fn list_runs(dir: &Path, workflow_id: Option<&str>) -> Result<Vec<WorkflowRunRecord>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
 
     let mut records = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
+    for entry in entries {
+        let path = entry?.path();
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
@@ -261,14 +272,14 @@ pub fn list_runs(dir: &Path, workflow_id: Option<&str>) -> Result<Vec<WorkflowRu
             continue;
         }
         records.push(record);
+        // A record outside the top N of a prefix cannot enter the final top N.
+        // Read every file (legacy names need not encode time), but keep at most 2N.
+        if records.len() == 2 * MAX_LISTED_WORKFLOW_RUNS {
+            retain_newest(&mut records);
+        }
     }
 
-    records.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    records.truncate(MAX_LISTED_WORKFLOW_RUNS);
+    retain_newest(&mut records);
     Ok(records)
 }
 
@@ -375,6 +386,78 @@ mod tests {
 
         let filtered = list_runs(&dir, Some("a")).unwrap();
         assert_eq!(filtered, vec![first]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batched_history_matches_full_sort_after_filtering_without_pruning_files() {
+        let dir = test_dir();
+        let start = Utc::now();
+        let mut all = Vec::new();
+        for i in 0..413 {
+            let time = start + chrono::Duration::seconds((i * 19) % 47);
+            let id = if i % 31 == 0 { "rare" } else { "usual" };
+            let mut record = build_record(
+                &workflow(id, "Demo"),
+                &execution(WorkflowExecutionStatus::Indeterminate),
+                time,
+                time,
+                10,
+            );
+            record.id = format!("run-{i}");
+            let mut legacy = serde_json::to_value(&record).unwrap();
+            legacy.as_object_mut().unwrap().remove("source");
+            fs::write(
+                dir.join(format!("other-{}.json", 413 - i)),
+                legacy.to_string(),
+            )
+            .unwrap();
+            all.push(record);
+        }
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        all.sort_by_key(|r| std::cmp::Reverse((r.started_at.clone(), r.id.clone())));
+        for filter in [None, Some("usual"), Some("rare"), Some("absent")] {
+            let expected = all
+                .iter()
+                .filter(|r| filter.is_none_or(|id| r.workflow_id == id))
+                .take(MAX_LISTED_WORKFLOW_RUNS)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(list_runs(&dir, filter).unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), all.len() + 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_ties_keep_the_first_records_across_batches() {
+        let time = Utc::now();
+        let first = build_record(
+            &workflow("demo", "Demo"),
+            &execution(WorkflowExecutionStatus::Stopped),
+            time,
+            time,
+            0,
+        );
+        let mut records = vec![first.clone(); MAX_LISTED_WORKFLOW_RUNS];
+        for duration_ms in [1, 2] {
+            let later = WorkflowRunRecord {
+                duration_ms,
+                ..first.clone()
+            };
+            records.extend(vec![later; MAX_LISTED_WORKFLOW_RUNS]);
+            retain_newest(&mut records);
+            assert_eq!(records, vec![first.clone(); MAX_LISTED_WORKFLOW_RUNS]);
+        }
+    }
+
+    #[test]
+    fn only_a_missing_history_directory_is_treated_as_empty() {
+        let dir = test_dir();
+        let path = dir.join("workflow-runs");
+        assert!(list_runs(&path, None).unwrap().is_empty());
+        fs::write(&path, "not a directory").unwrap();
+        assert!(list_runs(&path, None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
