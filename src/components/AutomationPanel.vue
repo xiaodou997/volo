@@ -483,7 +483,7 @@ onMounted(() => {
           <input v-model="retryEnabled" type="checkbox" :disabled="busy" />
           <div>
             <strong>失败后自动重试</strong>
-            <span>仅对当前 occurrence 重试；不会跨过下一次正常调度时间。</span>
+            <span>重试会从头运行。若前面已完成发通知、调用 AI 等操作，或结果未知，本次不重试。下次计划不受影响。</span>
           </div>
         </label>
 
@@ -589,7 +589,7 @@ onMounted(() => {
             <li>Medium / High / Critical 能力必须提前授予 Workflow <code>Always</code> 权限。</li>
             <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
             <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
-            <li>未配置 Retry 时失败不会重试；启用后按固定间隔重试，且不会跨过下一次正常调度。</li>
+            <li>自动重试默认关闭。开启后，只重试明确失败的任务，且失败前的步骤须全部是内置只读操作。重试不会跨过下次调度。</li>
             <li>调度记录展示排队与执行状态；工作流步骤详情可在「最近运行」中查看。</li>
           </ul>
         </div>

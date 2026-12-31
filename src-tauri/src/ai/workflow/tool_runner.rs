@@ -303,7 +303,7 @@ mod tests {
         .expect("the step deadline should terminate a pending request")
         .unwrap();
         assert_eq!(execution.status, WorkflowExecutionStatus::Indeterminate);
-        assert!(!execution.status.should_retry());
+        assert!(!execution.can_retry(&workflow));
         assert_eq!(
             execution.steps[0].status,
             crate::ai::workflow::WorkflowStepStatus::Indeterminate

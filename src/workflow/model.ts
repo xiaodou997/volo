@@ -63,6 +63,7 @@ export interface WorkflowRunRecord {
   automationId?: string;
   scheduledFor?: string;
   retryAttempt?: number;
+  retryBlockedByPriorStep?: boolean;
   startedAt: string;
   finishedAt: string;
   durationMs: number;
@@ -167,9 +168,11 @@ export function workflowRunFailedStep(run: WorkflowRunRecord): WorkflowRunStepRe
 }
 
 export function workflowRunErrorText(run: WorkflowRunRecord): string {
-  const failedStep = workflowRunFailedStep(run);
-  if (failedStep?.error) return failedStep.error;
-  if (run.error) return run.error;
+  const error = workflowRunFailedStep(run)?.error || run.error;
+  if (run.status === 'failed' && run.source === 'automation' && run.retryBlockedByPriorStep) {
+    return `前面已有操作完成，为避免重复，本次不自动重试。${error || '执行失败'}`;
+  }
+  if (error) return error;
   return run.status === 'indeterminate' ? '执行结果未知，请先核实，不要自动重试' : run.status === 'failed' ? '执行失败' : '';
 }
 
