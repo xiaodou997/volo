@@ -66,9 +66,29 @@ are controlled regression fixtures, not reported production incidents.
 - If the terminal transaction hits SQLITE_BUSY or SQLITE_LOCKED, retry only
   that write after 250 ms and 1 s, preserving the original finish timestamp.
   Each write is still subject to the SQLite busy timeout. The worker keeps
-  its slot while retrying. A rejected transition is not retried. An exhausted
-  write or interrupted worker can leave a running row for restart recovery;
-  a future scan never runs the same external work to reconstruct a result.
+  its slot while retrying. A rejected transition is not retried.
+
+### Recovery without restarting
+
+On an admitted worker's first terminal write failure after the above
+retries, the old dispatcher logged the error and left the row running.
+That blocked even the next **regular** occurrence until Volo restarted.
+
+The new dispatcher arms a receipt only after admission commits. Normal
+completion disarms it. Losing the worker or its acknowledgement leaves
+just the attempt ID for the existing scanner. Before admitting more work,
+the scanner changes those exact IDs from running to indeterminate, without
+re-executing the workflow or creating a retry. It never infers worker death
+from a timeout, and never downgrades a committed terminal state. A later
+regular occurrence remains eligible. This does not prove whether an external
+service completed or stopped work.
+
+If repair fails, the IDs stay charged to their worker slots until a later
+scan acknowledges the write. Other slots can still dispatch. If all four
+are occupied, admission waits rather than building an unbounded repair
+queue. A permanent database fault still requires intervention. Process
+exit (including release panic-abort) uses the separate startup recovery
+under the scheduler lock; no in-memory ID is required across restarts.
 
 ### Scan cost with a pending backlog
 
@@ -118,8 +138,8 @@ an old client start. The migration has not run on a real user profile.
 
 The internal journal persists only occurrence identity, definition, timing,
 and status, not workflow inputs/outputs or actual screen/clipboard content.
-An interrupted terminal commit leaves the attempt running for restart
-reconciliation. Workflow Run History is a separate best-effort audit.
+An interrupted terminal write can leave a running row until the next
+successful reconciliation. Workflow Run History is a separate best-effort audit.
 
 ## Inspect and cancel a queued occurrence
 
@@ -166,6 +186,11 @@ with channels. One keeps a job running through the next scan while an
 unrelated job starts. Another stages ten jobs, holds four slots, and then
 releases just one to drain six remaining jobs in order. A competing SQLite
 writer tests the bounded completion path without running an external tool.
+An injected terminal write failure reproduces the stuck row. A second
+failed repair leaves the ID intact while an unrelated job runs; after
+recovery only the later scheduled occurrence may start. Dropping four
+workers also exercises bounded backpressure and a lost acknowledgement
+after a successful commit.
 M1 and scheduler smoke workflows use the same scan, admission and finish
 boundaries. No real external effects or production profile are involved.
 Physical install, real sleep/wake, OS authorization, signed release,
