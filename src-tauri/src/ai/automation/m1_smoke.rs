@@ -20,7 +20,10 @@ use crate::ai::workflow::{
 use crate::core::permission::{enforce_background, store, Grant, PermissionEngine, Scope};
 use crate::error::{Result, VoloError};
 
-use super::storage::{claim_due_automations, list_automations, save_automation};
+use super::storage::{
+    begin_attempt, claim_due_automations, finish_attempt, list_automations, save_automation,
+    AttemptOutcome,
+};
 use super::{AutomationTrigger, WorkflowAutomation};
 
 const PLUGIN_ID: &str = "m1-smoke-plugin";
@@ -331,6 +334,7 @@ async fn m1_real_background_contract_closes_the_loop() {
     let claim = &claims[0];
     assert_eq!(claim.scheduled_for, at(12, 15));
     assert_eq!(claim.retry_attempt, None);
+    assert!(begin_attempt(&automations_dir, claim).unwrap());
     assert!(claim_due_automations(&automations_dir, at(12, 15))
         .unwrap()
         .is_empty());
@@ -396,6 +400,13 @@ async fn m1_real_background_contract_closes_the_loop() {
         12,
     );
     history::record_run(&runs_dir, &record).unwrap();
+    finish_attempt(
+        &automations_dir,
+        claim,
+        AttemptOutcome::Completed,
+        finished_at,
+    )
+    .unwrap();
 
     let runs = history::list_runs(&runs_dir, Some(&persisted.id)).unwrap();
     assert_eq!(runs.len(), 1);

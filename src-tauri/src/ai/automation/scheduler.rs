@@ -2,8 +2,9 @@
 //!
 //! MVP 语义：
 //! - 每 15 秒检查一次 due Automations；
-//! - storage 在 claim 时先推进 nextRunAt，避免同一 occurrence 重复执行；
-//! - missed occurrences 不补跑；
+//! - SQLite 原子写入 durable pending attempt 并推进 nextRunAt；
+//! - OS 进程锁保障唯一 scheduler，重启后 pending 恢复、running 标记 indeterminate；
+//! - 唤醒时领取一个原到期 occurrence，跳过中间 missed slots；
 //! - 同一 tick 内最多并发执行 4 个 due jobs；tick 会等待本批次完成，因此不会跨 tick 重叠；
 //! - 未配置 retryPolicy 时保持原行为；配置后按固定 backoff 重试，且 retry 不跨过下一次正常 schedule；
 //! - 缺失 Workflow 不会阻断 scheduler，下一周期仍会继续尝试。
@@ -22,7 +23,8 @@ use crate::ai::workflow::commands::{
 use crate::error::{Result, VoloError};
 
 use super::storage::{
-    automations_dir, claim_due_automations, schedule_retry_after_failure, DueAutomation,
+    automations_dir, begin_attempt, claim_due_automations, finish_attempt, recover_interrupted,
+    try_scheduler_lock, AttemptOutcome, DueAutomation,
 };
 
 const SCHEDULER_TICK: Duration = Duration::from_secs(15);
@@ -47,6 +49,26 @@ pub(crate) fn start(app: AppHandle) {
             "Automation scheduler started"
         );
 
+        // Ownership is acquired before recovery and retained for the entire
+        // loop. Do not mark another live process's running attempts unknown.
+        let _owner = loop {
+            let acquired = automations_dir(&app).and_then(|dir| {
+                let owner = try_scheduler_lock(&dir)?;
+                let interrupted = recover_interrupted(&dir)?;
+                if interrupted > 0 {
+                    tracing::warn!(
+                        interrupted,
+                        "interrupted automation attempts need reconciliation"
+                    );
+                }
+                Ok(owner)
+            });
+            match acquired {
+                Ok(owner) => break owner,
+                Err(error) => tracing::warn!("automation ownership/recovery failed: {error}"),
+            }
+            tokio::time::sleep(SCHEDULER_TICK).await;
+        };
         loop {
             let now = Utc::now();
             if let Err(error) = tick(&app, now).await {
@@ -58,7 +80,7 @@ pub(crate) fn start(app: AppHandle) {
 }
 
 /// 执行一次调度 tick，返回本轮成功 claim 的 Automation 数量。
-pub(crate) async fn tick(app: &AppHandle, now: DateTime<Utc>) -> Result<usize> {
+async fn tick(app: &AppHandle, now: DateTime<Utc>) -> Result<usize> {
     let dir = automations_dir(app)?;
     let claimed = claim_due_automations(&dir, now)?;
     let claimed_count = claimed.len();
@@ -73,30 +95,31 @@ pub(crate) async fn tick(app: &AppHandle, now: DateTime<Utc>) -> Result<usize> {
     Ok(claimed_count)
 }
 
-fn schedule_retry(dir: &Path, claim: &DueAutomation) {
-    match schedule_retry_after_failure(dir, claim, Utc::now()) {
+fn complete(dir: &Path, claim: &DueAutomation, outcome: AttemptOutcome) {
+    match finish_attempt(dir, claim, outcome, Utc::now()) {
         Ok(Some(record)) => {
             if let Some(retry) = record.retry_state {
-                tracing::info!(
-                    automation_id = %claim.automation.id,
-                    retry_attempt = retry.attempt,
-                    retry_at = %retry.retry_at,
-                    "automation retry scheduled"
-                );
+                tracing::info!(automation_id = %claim.automation.id, retry_attempt = retry.attempt,
+                    retry_at = %retry.retry_at, "automation retry scheduled");
             }
         }
         Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(
-                automation_id = %claim.automation.id,
-                "failed to persist automation retry state: {}",
-                error
-            );
-        }
+        // A failed terminal transaction must leave the attempt running, not
+        // schedule blind retry. Restart reconciles it as indeterminate.
+        Err(error) => tracing::warn!(automation_id = %claim.automation.id,
+            "automation terminal state not committed: {error}"),
     }
 }
 
 async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
+    match begin_attempt(dir, &claim) {
+        Ok(true) => {}
+        Ok(false) => return, // cancelled/claimed by another owner
+        Err(error) => {
+            tracing::warn!("automation attempt could not start: {error}");
+            return;
+        }
+    }
     let automation_id = claim.automation.id.clone();
     let workflow_id = claim.automation.workflow_id.clone();
     let scheduled_for = claim.scheduled_for;
@@ -113,7 +136,7 @@ async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
                 "automation skipped because workflow could not be loaded: {}",
                 error
             );
-            schedule_retry(dir, &claim);
+            complete(dir, &claim, AttemptOutcome::Failed);
             return;
         }
     };
@@ -123,9 +146,17 @@ async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
 
     match run_workflow_background(app.clone(), workflow, None, run_context).await {
         Ok(execution) => {
-            if execution.status.should_retry() {
-                schedule_retry(dir, &claim);
-            }
+            let outcome = if execution.status.should_retry() {
+                AttemptOutcome::Failed
+            } else if matches!(
+                execution.status,
+                crate::ai::workflow::WorkflowExecutionStatus::Indeterminate
+            ) {
+                AttemptOutcome::Indeterminate
+            } else {
+                AttemptOutcome::Completed
+            };
+            complete(dir, &claim, outcome);
             tracing::info!(
                 automation_id = %automation_id,
                 workflow_id = %workflow_id,
@@ -144,9 +175,12 @@ async fn execute_claim(app: &AppHandle, dir: &Path, claim: DueAutomation) {
                 "automation workflow run failed before execution completed: {}",
                 error
             );
-            if !matches!(error, VoloError::OutcomeUnknown(_)) {
-                schedule_retry(dir, &claim);
-            }
+            let outcome = if matches!(error, VoloError::OutcomeUnknown(_)) {
+                AttemptOutcome::Indeterminate
+            } else {
+                AttemptOutcome::Failed
+            };
+            complete(dir, &claim, outcome);
         }
     }
 }
@@ -269,6 +303,7 @@ mod tests {
         let claim = &claimed[0];
         assert_eq!(claim.automation.workflow_id, workflow.id);
         assert_eq!(claim.scheduled_for, at(12, 15));
+        assert!(begin_attempt(&automations_dir, claim).unwrap());
 
         let persisted =
             workflow_storage::load_workflow(&workflows_dir, &claim.automation.workflow_id).unwrap();
@@ -320,6 +355,13 @@ mod tests {
         assert_eq!(runs[0].steps.len(), 1);
         assert_eq!(runs[0].steps[0].step_id, "echo");
 
+        finish_attempt(
+            &automations_dir,
+            claim,
+            AttemptOutcome::Completed,
+            at(12, 15),
+        )
+        .unwrap();
         let records = list_automations(&automations_dir).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].parsed_next_run().unwrap(), Some(at(12, 30)));
