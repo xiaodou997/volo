@@ -1,9 +1,8 @@
-# M2: transactional automation storage (first increment)
+# M2: transactional automation storage and bounded dispatch
 
 This is the durable delivery foundation, not a claim of full M2 completion.
-The existing 15-second scheduler tick and four-way batch concurrency remain.
-The next increment separates scanning from long-running work, then exposes
-the attempt journal and cancellation/reconciliation in the automation UI.
+The scheduler still scans every 15 seconds with at most four concurrent
+workflows, but no longer waits for an entire batch before the next scan.
 
 ## Baseline evidence
 
@@ -47,6 +46,56 @@ are controlled regression fixtures, not reported production incidents.
   Work admitted before the deadline can finish; the next occurrence
   cannot overlap it. Interrupted running retries become indeterminate.
 
+## Dispatch and capacity
+
+- The old scheduler awaited the slowest workflow in the batch *before*
+  sleeping another 15 seconds. The scanner now uses an interval that skips
+  missed timer ticks. The durable occurrence policy above remains separate.
+- Even at full capacity, a scan can stage unrelated due work on disk. The
+  scan still visits all definitions, but returns only a capped count; it
+  does not allocate a task or load a second queue for every pending job.
+- Up to four Tokio tasks each select **one** pending attempt and transition
+  it to running under the same SQLite write lock. Oldest due time wins,
+  then insertion order for ties. The lock is released before any workflow
+  runs. A free worker can drain further pending work immediately without
+  waiting for other workers. An expired retry at the front pauses admission
+  until the next successful scan replaces it; no busy loop.
+- Scheduler database calls use Tokio's existing blocking pool, not dedicated
+  per-job threads. SQLite contention and slow storage can still delay a scan;
+  this is not a real-time deadline or a memory/CPU performance guarantee.
+- If the terminal transaction hits SQLITE_BUSY or SQLITE_LOCKED, retry only
+  that write after 250 ms and 1 s, preserving the original finish timestamp.
+  Each write is still subject to the SQLite busy timeout. The worker keeps
+  its slot while retrying. A rejected transition is not retried. An exhausted
+  write or interrupted worker can leave a running row for restart recovery;
+  a future scan never runs the same external work to reconstruct a result.
+
+### Scan cost with a pending backlog
+
+The first draft still queried each definition's busy state even when its
+next deadline was in the future with no retry intent. Skipping that query
+does not skip any queued work: the ready count and admission use the
+attempts table independently.
+
+Isolated Linux release build, temporary SQLite databases on tmpfs, bundled
+rusqlite 0.32.1. Create matching enabled 15-minute definitions at 12:00.
+Scan at 12:15, leave all work pending and repeat at the same logical time.
+Alternate order between the prior full claim (164b724) and the capped
+scan. Discard three warm-ups; report the median of five rounds of 31
+samples each (milliseconds; nearest-rank p95 within each round).
+
+| Pending | Full claim p50 / p95 | Capped scan p50 / p95 |
+| ---: | ---: | ---: |
+| 10 | 0.195 / 1.686 | 0.094 / 1.178 |
+| 100 | 1.547 / 3.724 | 0.332 / 1.577 |
+| 1,000 | 12.508 / 30.872 | 2.126 / 7.674 |
+
+This isolates the cost of rechecking already-queued work. The old call
+returns every pending definition; the new scan returns a count of up to
+four and defers individual reads to workers. It does not measure fresh
+enqueue, admission, workflow throughput, physical disk, or end-to-end
+latency. The prior scheduler did not rescan while waiting for a batch.
+
 ## Upgrade and rollback
 
 Close older Volo processes before upgrading. The store uses the existing
@@ -71,7 +120,7 @@ The internal journal persists only occurrence identity, definition, timing,
 and status, not workflow inputs/outputs or actual screen/clipboard content.
 An interrupted terminal commit leaves the attempt running for restart
 reconciliation. The current Workflow Run History remains a separate
-best-effort audit; journal UI, retention and live reconciliation are next
+best-effort audit; journal UI, retention and further live reconciliation are next
 steps, not delivered by this increment.
 
 ## Validation
@@ -84,8 +133,13 @@ before/after the running transition. The retry boundary fixture fails at
 12:15, stages a retry at 12:16, reopens at 12:31 and expects just the 12:30
 regular occurrence. Controls cover an unstaged intent, a busy worker at
 12:30, rollback on replacement failure and an already-running retry.
-No real external effects or production
-profile are involved. Existing M1 and scheduler smoke workflows call the
-same durable begin/finish boundaries. Physical install, real sleep/wake,
-OS authorization, signed release, load/fairness and end-to-end migration
-on an actual user profile still require acceptance.
+Dispatcher tests use a controlled clock and gate the workflow callbacks
+with channels. One keeps a job running through the next scan while an
+unrelated job starts. Another stages ten jobs, holds four slots, and then
+releases just one to drain six remaining jobs in order. A competing SQLite
+writer tests the bounded completion path without running an external tool.
+M1 and scheduler smoke workflows use the same scan, admission and finish
+boundaries. No real external effects or production profile are involved.
+Physical install, real sleep/wake, OS authorization, signed release,
+large-queue profiling and end-to-end migration on an actual user profile
+still require acceptance.
