@@ -80,7 +80,10 @@ impl<'a> WorkflowToolRunner<'a> {
             Some(timeout) => tokio::time::timeout(timeout, backend.chat(&messages, &[]))
                 .await
                 .map_err(|_| {
-                    VoloError::Other(format!("workflow AI step 超时（{} 秒）", timeout.as_secs()))
+                    VoloError::OutcomeUnknown(format!(
+                        "workflow AI step 超时（{} 秒）",
+                        timeout.as_secs()
+                    ))
                 })??,
             None => backend.chat(&messages, &[]).await?,
         };
@@ -165,13 +168,7 @@ mod tests {
             _messages: &'a [Message],
             _tools: &'a [ToolSpec],
         ) -> Pin<Box<dyn Future<Output = Result<ChatResponse>> + Send + 'a>> {
-            Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                Ok(ChatResponse {
-                    content: Some("late".to_string()),
-                    tool_calls: vec![],
-                })
-            })
+            Box::pin(std::future::pending())
         }
     }
 
@@ -281,7 +278,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_ai_timeout_fails_the_step_instead_of_hanging() {
+    async fn background_ai_timeout_stops_without_scheduling_a_replay() {
         let executor = MockToolExecutor::new();
         let backend = SlowChatBackend;
         let runner = WorkflowToolRunner::with_backend_timeout(
@@ -298,10 +295,20 @@ mod tests {
             }],
         };
 
-        let execution = execute_workflow(&workflow, Value::Null, &runner)
-            .await
-            .unwrap();
-        assert_eq!(execution.status, WorkflowExecutionStatus::Failed);
+        let execution = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_workflow(&workflow, Value::Null, &runner),
+        )
+        .await
+        .expect("the step deadline should terminate a pending request")
+        .unwrap();
+        assert_eq!(execution.status, WorkflowExecutionStatus::Indeterminate);
+        assert!(!execution.status.should_retry());
+        assert_eq!(
+            execution.steps[0].status,
+            crate::ai::workflow::WorkflowStepStatus::Indeterminate
+        );
+        assert!(execution.output.is_none());
         assert!(execution.error.as_deref().unwrap().contains("AI step 超时"));
     }
 

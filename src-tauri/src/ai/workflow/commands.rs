@@ -9,7 +9,7 @@ use crate::ai::llm::OpenAiBackend;
 use crate::ai::mcp::McpRegistry;
 use crate::ai::plugin_tools::{AgentToolExecutor, PluginToolState};
 use crate::ai::tool_executor::ToolExecutor;
-use crate::core::config::Config;
+use crate::core::config::{Config, LlmConfig};
 use crate::core::permission::PermissionEngine;
 use crate::error::{Result, VoloError};
 use crate::plugin::manager::PluginState;
@@ -31,7 +31,7 @@ pub(crate) fn workflow_principal(workflow_id: &str) -> String {
     format!("workflow:{}", workflow_id)
 }
 
-fn llm_backend_for(app: &AppHandle, workflow: &Workflow) -> Result<Option<OpenAiBackend>> {
+fn llm_config_for(app: &AppHandle, workflow: &Workflow) -> Result<Option<LlmConfig>> {
     let has_ai_step = workflow
         .steps
         .iter()
@@ -51,11 +51,7 @@ fn llm_backend_for(app: &AppHandle, workflow: &Workflow) -> Result<Option<OpenAi
             "Workflow 包含 AI step，请先配置 LLM API Key".to_string(),
         ));
     }
-    Ok(Some(OpenAiBackend::new(
-        llm.base_url,
-        llm.model,
-        llm.api_key,
-    )))
+    Ok(Some(llm))
 }
 
 async fn execute_and_record(
@@ -144,7 +140,8 @@ pub async fn workflow_run(
     input: Option<Value>,
 ) -> Result<WorkflowExecution> {
     validate_workflow(&workflow)?;
-    let llm_backend = llm_backend_for(&app, &workflow)?;
+    let llm_backend = llm_config_for(&app, &workflow)?
+        .map(|llm| OpenAiBackend::new(llm.base_url, llm.model, llm.api_key));
     let app_config = app.state::<Config>().get();
     let principal = workflow_principal(&workflow.id);
     let mcp = app.state::<McpRegistry>();
@@ -187,7 +184,9 @@ pub(crate) async fn run_workflow_background(
     run_context: history::WorkflowRunContext,
 ) -> Result<WorkflowExecution> {
     validate_workflow(&workflow)?;
-    let llm_backend = llm_backend_for(&app, &workflow)?;
+    let llm_backend = llm_config_for(&app, &workflow)?
+        .map(|llm| OpenAiBackend::for_automation(llm.base_url, llm.model, llm.api_key))
+        .transpose()?;
     let app_config = app.state::<Config>().get();
     let principal = workflow_principal(&workflow.id);
     let mcp = app.state::<McpRegistry>();

@@ -307,6 +307,7 @@ impl SseAccumulator {
 /// OpenAI 兼容后端
 pub struct OpenAiBackend {
     client: reqwest::Client,
+    scheduled: bool,
     base_url: String,
     model: String,
     api_key: String,
@@ -315,13 +316,36 @@ pub struct OpenAiBackend {
 impl OpenAiBackend {
     /// base_url 为空则使用 OpenAI 官方地址
     pub fn new(base_url: String, model: String, api_key: String) -> Self {
+        Self::with_client(base_url, model, api_key, reqwest::Client::new(), false)
+    }
+
+    /// A scheduled POST can incur usage even when its reply never arrives.
+    /// Do not follow redirects, resend it, or persist the endpoint / response
+    /// body in automation history. Manual and streaming clients are unchanged.
+    pub(crate) fn for_automation(base_url: String, model: String, api_key: String) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| VoloError::Other("无法创建后台 AI 客户端".into()))?;
+        Ok(Self::with_client(base_url, model, api_key, client, true))
+    }
+
+    fn with_client(
+        base_url: String,
+        model: String,
+        api_key: String,
+        client: reqwest::Client,
+        scheduled: bool,
+    ) -> Self {
         let base_url = if base_url.trim().is_empty() {
             DEFAULT_BASE_URL.to_string()
         } else {
             base_url.trim_end_matches('/').to_string()
         };
         Self {
-            client: reqwest::Client::new(),
+            client,
+            scheduled,
             base_url,
             model,
             api_key,
@@ -367,9 +391,29 @@ impl OpenAiBackend {
             .json(body)
             .send()
             .await
-            .map_err(|e| VoloError::Other(format!("LLM request failed: {}", e)))?;
+            .map_err(|e| {
+                if !self.scheduled {
+                    VoloError::Other(format!("LLM request failed: {}", e))
+                } else if e.is_builder() || e.is_connect() {
+                    VoloError::Other(format!("后台 AI 请求未发出: {}", e.without_url()))
+                } else {
+                    VoloError::OutcomeUnknown("后台 AI 请求中断，请核实服务端用量".into())
+                }
+            })?;
 
         let status = resp.status();
+        if self.scheduled && status != reqwest::StatusCode::OK {
+            // A gateway error, timeout or client disconnect is not proof
+            // that the provider rejected the operation before processing.
+            let detail = format!("后台 AI 请求返回 HTTP {}", status.as_u16());
+            return Err(
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 499) {
+                    VoloError::Other(detail)
+                } else {
+                    VoloError::OutcomeUnknown(detail)
+                },
+            );
+        }
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             let snippet: String = text.chars().take(300).collect();
@@ -393,17 +437,32 @@ impl ChatBackend for OpenAiBackend {
             let body = self.request_body(messages, tools, false);
             let resp = self.send_request(&body).await?;
 
-            let payload: Value = resp
-                .json()
-                .await
-                .map_err(|e| VoloError::Other(format!("LLM response parse failed: {}", e)))?;
+            let payload: Value = resp.json().await.map_err(|e| {
+                if self.scheduled {
+                    VoloError::OutcomeUnknown("后台 AI 响应不完整或无法解析".into())
+                } else {
+                    VoloError::Other(format!("LLM response parse failed: {}", e))
+                }
+            })?;
 
             let message = payload
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c| c.get("message"))
+                .filter(|msg| {
+                    !self.scheduled
+                        || msg["content"].is_string()
+                        || msg["refusal"].is_string()
+                        || msg["tool_calls"]
+                            .as_array()
+                            .is_some_and(|calls| !calls.is_empty())
+                })
                 .ok_or_else(|| {
-                    VoloError::Other("LLM response missing choices[0].message".into())
+                    if self.scheduled {
+                        VoloError::OutcomeUnknown("后台 AI 响应缺少有效消息".into())
+                    } else {
+                        VoloError::Other("LLM response missing choices[0].message".into())
+                    }
                 })?;
 
             let content = message
@@ -663,5 +722,102 @@ mod tests {
             .unwrap();
         assert_eq!(deltas, vec!["完整回答"]);
         assert_eq!(resp.content.as_deref(), Some("完整回答"));
+    }
+
+    /// A real loopback POST, not an external provider. Read the complete
+    /// request before losing the reply so this isn't a connect error.
+    async fn scheduled_chat(status: &str, body: &str) -> Result<ChatResponse> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = OpenAiBackend::for_automation(
+            format!("http://{}/private-path", listener.local_addr().unwrap()),
+            "mock".into(),
+            "test-key".into(),
+        )
+        .unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with("POST /private-path/chat/completions "));
+            let length = headers
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; length];
+            stream.read_exact(&mut buf).await.unwrap();
+            let request: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(request["model"], "mock");
+            assert!(request.get("tools").is_none());
+            if status.is_empty() {
+                return;
+            }
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (reply, ()) = tokio::join!(backend.chat(&[], &[]), server);
+            reply
+        })
+        .await
+        .expect("request did not finish")
+    }
+
+    #[tokio::test]
+    async fn scheduled_chat_distinguishes_lost_replies_from_refusals() {
+        for (status, body) in [
+            ("", ""),
+            ("200 OK", "{"),
+            ("200 OK", r#"{"choices":[]}"#),
+            ("200 OK", r#"{"choices":[{"message":null}]}"#),
+            ("200 OK", r#"{"choices":[{"message":{}}]}"#),
+            ("200 OK", r#"{"choices":[{"message":{"content":123}}]}"#),
+            ("307 Temporary Redirect\r\nLocation: /repeat", ""),
+            ("408 Request Timeout", "private-body"),
+            ("499 Client Closed Request", "private-body"),
+            ("502 Bad Gateway", "private-body"),
+        ] {
+            let err = scheduled_chat(status, body).await.unwrap_err();
+            assert!(
+                matches!(err, VoloError::OutcomeUnknown(_)),
+                "{status}: {err}"
+            );
+            assert!(!err.to_string().contains("private-"));
+        }
+        for status in ["400 Bad Request", "429 Too Many Requests"] {
+            let err = scheduled_chat(status, "private-body").await.unwrap_err();
+            assert!(matches!(err, VoloError::Other(_)));
+            assert!(!err.to_string().contains("private-"));
+            assert!(err.to_string().contains(&status[..3]));
+        }
+        let reply = scheduled_chat("200 OK", r#"{"choices":[{"message":{"content":"done"}}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_chat_invalid_endpoint_is_a_local_failure() {
+        let backend = OpenAiBackend::for_automation(
+            "invalid-scheme://example.invalid/private-path".into(),
+            "mock".into(),
+            "test-key".into(),
+        )
+        .unwrap();
+        let err = backend.chat(&[], &[]).await.unwrap_err();
+        assert!(matches!(err, VoloError::Other(_)));
+        assert!(!err.to_string().contains("private-path"));
     }
 }
