@@ -66,6 +66,36 @@ a different call. Cancelling a caller unregisters its ID, not the remote
 operation; a broken partial line retires that writer rather than corrupting
 the next request. A retired connection requires a fresh connection.
 
+### Shared MCP startup and stdio recovery
+
+Scheduled workflows, manual runs and the Agent share one registry. During
+setup, concurrent callers for the same configured server name share one
+handshake. Incomplete connections are not published. Rejected, timed out
+or cancelled initialization releases the directly launched child; a later
+setup can try again. App shutdown stops setup and clears the registry.
+
+After EOF, a **new setup** can replace the stdio connection. A broken
+writer also retires once other outstanding replies have drained. A busy
+writer or a slow reply alone does not restart a server. Reconnecting
+does not send the lost call again. This is not live configuration reload,
+HTTP session renewal, or a guarantee about grandchildren started by a
+third-party command.
+
+On `b280b5f`, four simultaneous startup requests launched four copies of
+one mock stdio service. The registry kept one entry even after the peer
+exited, so a later call could not recover. With shared startup the same
+fixture launches one process; after a lost acknowledgement, only a new
+run requests the next connection. These are isolated Linux experiments,
+not observations of a user's installed servers.
+
+Run `cargo test --locked --lib ai::automation::scheduler::mcp_smoke` in
+`src-tauri`. The tests launch this same Rust test binary as a mock MCP
+server. A loopback socket controls the child while RPC goes over stdio.
+The first occurrence receives no acknowledgement, no retry is staged at
+12:16 and the next regular occurrence completes at 12:30. Other tests
+cover shutdown during startup and after dispatch, rejected handshakes
+and cancellation. No external MCP service or desktop access is needed.
+
 ### Missing MCP HTTP replies
 
 On `b010547`, a loopback MCP counter received the same scheduled call at

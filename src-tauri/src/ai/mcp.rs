@@ -19,8 +19,11 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{watch, OnceCell};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -65,59 +68,107 @@ impl McpClient {
     }
 }
 
-/// MCP 连接注册表（Tauri managed state）
+// One owner for the client and the direct child. Calls borrow an Arc to
+// the client only, so a pending call cannot keep a process alive on exit.
+struct LiveServer {
+    client: Arc<McpClient>,
+    _child: Option<Child>,
+}
+
+// Empty: initializing. A published None shares a failed handshake with
+// that generation's waiters, not with the next independent run.
+type Slot = Arc<OnceCell<Option<LiveServer>>>;
+
+fn ready(slot: &Slot) -> Option<&Arc<McpClient>> {
+    let client = &slot.get()?.as_ref()?.client;
+    match client.as_ref() {
+        McpClient::Stdio(conn) if conn.retired() => None,
+        _ => Some(client),
+    }
+}
+
 pub struct McpRegistry {
-    connections: Mutex<HashMap<String, Arc<McpClient>>>,
-    children: Mutex<HashMap<String, Child>>,
+    connections: Mutex<HashMap<String, Slot>>,
+    stopping: watch::Sender<bool>,
 }
 
 impl McpRegistry {
     pub fn new() -> Self {
         Self {
             connections: Mutex::new(HashMap::new()),
-            children: Mutex::new(HashMap::new()),
+            stopping: watch::Sender::new(false),
         }
     }
 
-    /// 连接所有 enabled 的 server。已连接的跳过（幂等）；
-    /// url 非空走 Streamable HTTP，否则 stdio 子进程；
-    /// 单 server 失败/超时 warn + skip，不阻断其余 server
+    /// Share startup per server without holding the registry lock over I/O.
+    /// Only new setup can replace a retired transport; never replay a call.
     pub async fn connect_all(&self, servers: &HashMap<String, McpServerConfig>) {
+        let mut stopping = self.stopping.subscribe();
         for (name, config) in servers {
             if !config.enabled {
                 continue;
             }
-            let already = self
-                .connections
-                .lock()
-                .map(|c| c.contains_key(name))
-                .unwrap_or(false);
-            if already {
-                continue;
-            }
-
-            match timeout(CONNECT_TIMEOUT, Self::connect_one(config)).await {
-                Ok(Ok((client, child))) => {
-                    info!(
-                        "MCP server {} 已连接（{} 个工具）",
-                        name,
-                        client.tools().len()
-                    );
-                    if let Ok(mut connections) = self.connections.lock() {
-                        connections.insert(name.clone(), Arc::new(client));
-                    }
-                    if let Some(child) = child {
-                        if let Ok(mut children) = self.children.lock() {
-                            children.insert(name.clone(), child);
-                        }
+            let slot = {
+                let Ok(mut connections) = self.connections.lock() else {
+                    warn!("McpRegistry lock poisoned");
+                    return;
+                };
+                if *stopping.borrow() {
+                    return;
+                }
+                match connections.get(name) {
+                    Some(slot) if slot.get().is_none() => Arc::clone(slot),
+                    Some(slot) if ready(slot).is_some() => continue,
+                    _ => {
+                        let slot = Slot::default();
+                        connections.insert(name.clone(), Arc::clone(&slot));
+                        slot
                     }
                 }
-                Ok(Err(e)) => warn!("MCP server {} 连接失败: {}", name, e),
-                Err(_) => warn!(
+            };
+            let connected = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stop| *stop) => return,
+                result = slot.get_or_init(|| Self::open(name, config)) => result,
+            };
+            if connected.is_none() {
+                // A late waiter must not evict a newer generation.
+                if let Ok(mut connections) = self.connections.lock() {
+                    if connections
+                        .get(name)
+                        .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                    {
+                        connections.remove(name);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn open(name: &str, config: &McpServerConfig) -> Option<LiveServer> {
+        match timeout(CONNECT_TIMEOUT, Self::connect_one(config)).await {
+            Ok(Ok((client, child))) => {
+                info!(
+                    "MCP server {} 已连接（{} 个工具）",
+                    name,
+                    client.tools().len()
+                );
+                Some(LiveServer {
+                    client: Arc::new(client),
+                    _child: child,
+                })
+            }
+            Ok(Err(e)) => {
+                warn!("MCP server {} 连接失败: {}", name, e);
+                None
+            }
+            Err(_) => {
+                warn!(
                     "MCP server {} 连接超时（{} 秒）",
                     name,
                     CONNECT_TIMEOUT.as_secs()
-                ),
+                );
+                None
             }
         }
     }
@@ -136,6 +187,8 @@ impl McpRegistry {
         config: &McpServerConfig,
     ) -> Result<(McpConnection<ChildStdout, ChildStdin>, Child)> {
         let mut child = Command::new(&config.command)
+            // Covers handshake rejection, cancellation and timeout before publication.
+            .kill_on_drop(true)
             .args(&config.args)
             .envs(&config.env)
             .stdin(Stdio::piped())
@@ -168,7 +221,10 @@ impl McpRegistry {
         };
 
         let mut specs = Vec::new();
-        for (server, conn) in connections.iter() {
+        for (server, slot) in connections.iter() {
+            let Some(conn) = ready(slot) else {
+                continue;
+            };
             for tool in conn.tools() {
                 specs.push(ToolSpec {
                     name: format!(
@@ -209,10 +265,13 @@ impl McpRegistry {
                 .lock()
                 .map_err(|_| VoloError::Other("McpRegistry lock poisoned".to_string()))?;
             let mut found = None;
-            for (server, conn) in connections.iter() {
+            for (server, slot) in connections.iter() {
                 if sanitize(server) != san_server {
                     continue;
                 }
+                let Some(conn) = ready(slot) else {
+                    continue;
+                };
                 if let Some(tool) = conn.tools().iter().find(|t| sanitize(&t.name) == san_tool) {
                     found = Some((conn.clone(), tool.name.clone()));
                     break;
@@ -226,13 +285,7 @@ impl McpRegistry {
 
     /// 杀掉所有 MCP 子进程并清空连接表（应用退出时调用）
     pub fn shutdown(&self) {
-        if let Ok(mut children) = self.children.lock() {
-            for (name, mut child) in children.drain() {
-                if let Err(e) = child.start_kill() {
-                    warn!("MCP server {} 终止失败: {}", name, e);
-                }
-            }
-        }
+        self.stopping.send_replace(true);
         if let Ok(mut connections) = self.connections.lock() {
             connections.clear();
         }
@@ -241,7 +294,10 @@ impl McpRegistry {
     /// 已连接 server 数（测试用）
     #[cfg(test)]
     pub fn connection_count(&self) -> usize {
-        self.connections.lock().map(|c| c.len()).unwrap_or(0)
+        self.connections
+            .lock()
+            .map(|c| c.values().filter_map(ready).count())
+            .unwrap_or(0)
     }
 }
 
