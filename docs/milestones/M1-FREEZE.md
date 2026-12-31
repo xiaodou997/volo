@@ -54,7 +54,9 @@ Merged as: `dcd1a65b5b982a3566f7d4d260b007cdd060c7b8`
 
 - Added a 60-second hard timeout for AI steps in background Automation mode.
 - Foreground/manual Workflow behavior remains unchanged.
-- Timeout becomes a normal failed execution so existing retry semantics can handle it.
+- At the M1 freeze a timeout was a retryable failure. The
+  [M2 receipt policy](M2-DURABILITY.md#scheduled-ai-requests) supersedes
+  that classification for scheduled AI requests without changing the deadline.
 
 Merged as: `237c013d970444576a5d3fbe2c70172a2e659193`
 

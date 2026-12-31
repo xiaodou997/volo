@@ -93,9 +93,35 @@ successful cases completed, and all cases ran at 12:30. These simulated
 times are not production telemetry. Run the in-tree transport regressions
 with `cargo test --locked --lib ai::mcp::` from `src-tauri`.
 
-These guards do not cover AI backend timeouts or make a multi-step
-workflow atomic: a later known failure can still trigger a configured
-retry from the beginning.
+### Scheduled AI requests
+
+The M1 timeout remains 60 seconds. For background runs it now stops the
+workflow as **indeterminate** instead of treating elapsed time as proof
+that the provider did no work. Before trying again, check provider usage
+and any effects from earlier steps. No prompt, response body or endpoint
+URL is included in the new transport errors.
+
+- Use the final OpenAI-compatible base URL. The scheduler does not follow
+  redirects or enable reqwest retries. Dropped or unreadable responses,
+  missing messages, gateway errors, HTTP 408/499 and redirects do not
+  trigger a new automatic attempt.
+- Local configuration, request construction, connection failures and
+  ordinary client rejections such as 400/429 retain their existing
+  failure/retry path. A received but unusable model answer (empty string
+  or an unexpected tool call) is still a workflow failure. Interactive
+  clients and streaming chat are unchanged.
+
+In a Linux loopback fixture, a mock provider read the POST and withheld
+the reply. Previously a one-minute retry repeated both the AI request
+and an earlier counter step. With the full 60-second deadline the same
+occurrence sent one request and ran the counter once. In 12 shorter
+runs (11 cases each, alternating with/without the counter), all six
+uncertain cases skipped the simulated 12:16 retry and still ran at 12:30.
+These are request counts, not evidence of provider billing.
+
+A later **known** failure can still cause a configured retry from step
+one, including earlier effects. None of these guards makes a multi-step
+workflow atomic.
 
 ## Dispatch and capacity
 
