@@ -40,6 +40,8 @@ pub struct AutomationRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Read model for a pending retry. On disk only older definitions carry
+    // this field; never persist a projection from the journal back into JSON.
     pub retry_state: Option<AutomationRetryState>,
 }
 
@@ -332,7 +334,7 @@ pub fn save_automation(
             None,
         )
     };
-    let record = AutomationRecord {
+    let mut record = AutomationRecord {
         automation,
         next_run_at,
         retry_state,
@@ -346,15 +348,56 @@ pub fn save_automation(
         )?;
     }
     put_record(&tx, &record, &generation)?;
+    if same_definition && record.retry_state.is_none() {
+        record.retry_state = tx
+            .query_row(
+                "SELECT attempt,due,planned FROM attempts WHERE automation_id=?1
+                 AND status='pending' AND generation=?2 AND attempt>0",
+                params![record.automation.id, generation],
+                pending_retry,
+            )
+            .optional()?;
+    }
     tx.commit()?;
     Ok(record)
 }
 
+fn pending_retry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRetryState> {
+    let retry_at: String = row.get(1)?;
+    let planned: String = row.get(2)?;
+    Ok(AutomationRetryState {
+        attempt: row.get(0)?,
+        original_scheduled_for: (planned != retry_at).then_some(planned),
+        retry_at,
+    })
+}
+
 pub fn list_automations(dir: &Path) -> Result<Vec<AutomationRecord>> {
-    Ok(all_records(&open_store(dir)?)?
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect())
+    let mut db = open_store(dir)?;
+    let tx = db.transaction()?;
+    let mut records = all_records(&tx)?;
+    // One snapshot. Walk just the pending queue via attempts_ready, not
+    // the entire history or one lookup per definition. all_records orders
+    // by id with SQLite's default binary collation.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT attempt,due,planned,automation_id,generation FROM attempts
+             WHERE status='pending' AND attempt>0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(3)?;
+            let Ok(i) = records.binary_search_by(|(r, _)| r.automation.id.cmp(&id)) else {
+                continue;
+            };
+            let (record, generation) = &mut records[i];
+            if row.get::<_, String>(4)? == *generation {
+                record.retry_state = Some(pending_retry(row)?);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(records.into_iter().map(|(r, _)| r).collect())
 }
 
 pub fn delete_automation(dir: &Path, id: &str) -> Result<()> {
@@ -625,19 +668,20 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
             record.retry_state = None;
             enqueue(&tx, &record, &generation, scheduled_for, scheduled_for, 0)?;
             put_record(&tx, &record, &generation)?;
-        } else if let Some(retry) = record.retry_state.clone() {
+        } else if let Some(retry) = record.retry_state.take() {
+            // Older builds kept a future retry only in the definition.
+            // Promote it once, in the same commit that clears that intent.
             let due = retry.parsed_retry_at()?;
-            if is_due(due, now) {
+            if due < scheduled_for {
                 let planned = retry
                     .original_scheduled_for
                     .as_deref()
                     .map(parse_time)
                     .transpose()?
                     .unwrap_or(due);
-                record.retry_state = None;
                 enqueue(&tx, &record, &generation, planned, due, retry.attempt)?;
-                put_record(&tx, &record, &generation)?;
             }
+            put_record(&tx, &record, &generation)?;
         }
     }
     let demand = tx.query_row(
@@ -805,12 +849,21 @@ pub(crate) fn finish_attempt(
                     if attempt <= policy.max_retries
                         && record.parsed_next_run()?.is_some_and(|t| retry_at < t)
                     {
+                        // The row is immediately cancellable, but workers
+                        // cannot admit it before its backoff deadline.
+                        enqueue(
+                            &tx,
+                            &record,
+                            &generation,
+                            claim.scheduled_for,
+                            retry_at,
+                            attempt,
+                        )?;
                         record.retry_state = Some(AutomationRetryState {
                             attempt,
                             retry_at: format_time(retry_at),
                             original_scheduled_for: Some(format_time(claim.scheduled_for)),
                         });
-                        put_record(&tx, &record, &generation)?;
                         retry_record = Some(record);
                     }
                 }
@@ -935,6 +988,11 @@ mod tests {
         let saved = save_automation(&dir, changed, at(12, 16)).unwrap();
         assert_eq!(saved.parsed_next_run().unwrap(), Some(at(12, 30)));
         assert!(saved.retry_state.is_none());
+        assert_eq!(
+            list_attempts(&dir, None, None, false).unwrap().items[0].status,
+            "cancelled"
+        );
+        assert!(start_next(&dir, || at(12, 16)).unwrap().is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1030,7 +1088,10 @@ mod tests {
         assert_eq!(first_retry.len(), 1);
         assert_eq!(first_retry[0].retry_attempt, Some(1));
         assert_eq!(first_retry[0].scheduled_for, first[0].scheduled_for);
-        assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
+        assert_eq!(
+            list_automations(&dir).unwrap()[0].retry_state.as_ref(),
+            Some(&retry)
+        );
 
         let scheduled = fail_attempt(&dir, &first_retry[0], at(12, 16))
             .unwrap()
@@ -1290,7 +1351,7 @@ mod tests {
         assert!(begin_attempt(&dir, &claim).unwrap());
         let db = open_store(&dir).unwrap();
         db.execute_batch(
-            "CREATE TRIGGER inject_failure BEFORE UPDATE ON automations
+            "CREATE TRIGGER inject_failure BEFORE INSERT ON attempts WHEN NEW.attempt>0
             BEGIN SELECT RAISE(ABORT,'retry write failure'); END",
         )
         .unwrap();
@@ -1624,6 +1685,97 @@ mod tests {
         );
         assert!(!cancel_pending(&dir, "job", &ids[0]).unwrap());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_can_be_cancelled_during_backoff_even_after_restart_and_unchanged_save() {
+        for cancel in [false, true] {
+            let dir = test_dir();
+            let job = retry_automation("晨报", 15, 2, 5);
+            save_automation(&dir, job.clone(), at(12, 0)).unwrap();
+            let first = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+            let expected = fail_attempt(&dir, &first, at(12, 15)).unwrap().unwrap();
+            let page = list_attempts(&dir, Some("晨报"), None, false).unwrap();
+            assert_eq!(page.items.len(), 2);
+            assert_eq!(page.items[1].id, first.occurrence_id);
+            let retry = &page.items[0];
+            assert_eq!(retry.status, "pending");
+            assert_eq!(retry.attempt, 1);
+            assert_eq!(retry.scheduled_for, format_time(at(12, 15)));
+            assert_eq!(retry.due_at, format_time(at(12, 20)));
+            assert_eq!(recover_interrupted(&dir).unwrap(), 0);
+            assert_eq!(save_automation(&dir, job, at(12, 16)).unwrap(), expected);
+            let idle = save_automation(&dir, automation("other", 60, true), at(12, 16)).unwrap();
+            assert_eq!(list_automations(&dir).unwrap(), vec![idle, expected]);
+            assert_eq!(scan_due(&dir, at(12, 16), 4).unwrap(), 0);
+            if cancel {
+                assert!(!cancel_pending(&dir, "other", &retry.id).unwrap());
+                assert!(cancel_pending(&dir, "晨报", &retry.id).unwrap());
+                assert!(!cancel_pending(&dir, "晨报", &retry.id).unwrap());
+            }
+            assert!(start_next(&dir, || at(12, 19)).unwrap().is_none());
+            assert_eq!(scan_due(&dir, at(12, 20), 4).unwrap(), usize::from(!cancel));
+            let started = start_next(&dir, || at(12, 20)).unwrap();
+            assert!(list_automations(&dir).unwrap()[1].retry_state.is_none());
+            if cancel {
+                assert!(started.is_none());
+            } else {
+                let claim = started.unwrap();
+                assert_eq!(claim.occurrence_id, retry.id);
+                assert!(!cancel_pending(&dir, "晨报", &retry.id).unwrap());
+                finish_attempt(&dir, &claim, AttemptOutcome::Completed, at(12, 20)).unwrap();
+            }
+            assert_eq!(scan_due(&dir, at(12, 30), 4).unwrap(), 1);
+            let normal = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+            assert_eq!(normal.scheduled_for, at(12, 30));
+            assert_eq!(normal.retry_attempt, None);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_retry_promotion_is_atomic_and_cannot_resurrect_after_cancellation() {
+        for original in [None, Some(format_time(at(12, 15)))] {
+            let dir = test_dir();
+            let mut legacy =
+                save_automation(&dir, retry_automation("job", 15, 2, 5), at(12, 15)).unwrap();
+            legacy.retry_state = Some(AutomationRetryState {
+                attempt: 1,
+                retry_at: format_time(at(12, 20)),
+                original_scheduled_for: original,
+            });
+            let db = open_store(&dir).unwrap();
+            put_record(&db, &legacy, "legacy").unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_clear BEFORE UPDATE ON automations
+                BEGIN SELECT RAISE(ABORT,'retain old intent'); END",
+            )
+            .unwrap();
+            assert!(scan_due(&dir, at(12, 16), 4).is_err());
+            assert_eq!(read_record(&db, "job").unwrap().unwrap().0, legacy);
+            assert!(list_attempts(&dir, None, None, false)
+                .unwrap()
+                .items
+                .is_empty());
+            db.execute_batch("DROP TRIGGER reject_clear").unwrap();
+            for minute in [16, 17] {
+                assert_eq!(scan_due(&dir, at(12, minute), 4).unwrap(), 0);
+                assert_eq!(list_automations(&dir).unwrap()[0], legacy);
+            }
+            assert!(read_record(&db, "job")
+                .unwrap()
+                .unwrap()
+                .0
+                .retry_state
+                .is_none());
+            drop(db);
+            let page = list_attempts(&dir, None, None, false).unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert!(cancel_pending(&dir, "job", &page.items[0].id).unwrap());
+            assert_eq!(scan_due(&dir, at(12, 20), 4).unwrap(), 0);
+            assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

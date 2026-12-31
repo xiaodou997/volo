@@ -52,8 +52,9 @@ fn normalize_background_resource(
 }
 
 #[tauri::command]
-pub fn automation_list(app: AppHandle) -> Result<Vec<AutomationRecord>> {
-    storage::list_automations(&storage::automations_dir(&app)?)
+pub async fn automation_list(app: AppHandle) -> Result<Vec<AutomationRecord>> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || storage::list_automations(&dir)).await
 }
 
 #[tauri::command]

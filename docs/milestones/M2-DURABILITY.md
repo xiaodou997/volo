@@ -27,8 +27,12 @@ are controlled regression fixtures, not reported production incidents.
   compare-and-set; edited/deleted pending work is cancelled. A definition
   generation changes on edit, so returning to an identical configuration
   cannot attach a stale retry. Running work isn't retroactively cancelled.
-- A terminal outcome and a retry intent are committed together. Original
-  scheduledFor remains constant across attempts; dueAt differs. An imported
+- A terminal outcome and its eligible pending retry are committed together.
+  The future dueAt gates execution, not visibility. The journal is the
+  sole owner of new retries; the overview and unchanged saves project
+  retryState from pending rows for the current generation. The first scan
+  promotes older, still-valid JSON intents and clears them atomically.
+  Original scheduledFor remains constant across attempts. An imported
   older retry lacks its original occurrence time, so its existing retryAt
   is used as the lineage anchor, not an invented historical timestamp.
 - Running attempts surviving scheduler ownership loss become indeterminate,
@@ -298,13 +302,16 @@ attempts arrive. A missing cursor is an error, not a silent page reset.
 - Only IDs, planned and due times, attempt number and status cross this
   IPC boundary. The timestamps are shown in local time, not claimed actual
   execution or notification delivery times. Legacy retries without a known
-  original time show only the retry deadline. A retry intent not yet staged
-  is still on the overview, not a queued attempt.
+  original time show only the retry deadline. Before the first scan, an
+  older definition's retry intent is visible only in the overview.
 - **仅待核实** finds indeterminate outcomes even beyond the first page.
   Check actual external effects before taking manual action. There is no
   replay button. An admitted attempt without a terminal record is not a
   guarantee that a worker is still alive.
-- **取消本次排队** requires confirmation. SQLite compares both IDs and
+- **等待重试** includes backoff and waiting for capacity. Use **取消本次重试**
+  before admission, including during backoff. Returning to the overview
+  reloads runtime state without replacing unsaved form edits.
+- **取消本次排队** and **取消本次重试** require confirmation. SQLite compares both IDs and
   changes only pending to cancelled. If admission won the race, cancellation
   reports no change. A missing acknowledgement requires a refresh. Running
   work is never interrupted; the next regular schedule stays intact.
@@ -358,9 +365,16 @@ disposable SQLite transactions with injected SQL failures, migration
 corruption/interruption, independent opens, compare-and-set, generation/ABA,
 retry lineage, and a child test process that exits without Rust cleanup
 before/after the running transition. The retry boundary fixture fails at
-12:15, stages a retry at 12:16, reopens at 12:31 and expects just the 12:30
-regular occurrence. Controls cover an unstaged intent, a busy worker at
-12:30, rollback on replacement failure and an already-running retry.
+12:15, queues a retry due at 12:16, reopens at 12:31 and expects just the
+12:30 regular occurrence. Controls cover legacy promotion rollback, a busy
+worker at 12:30, rollback on replacement failure and an already-running retry.
+
+Backoff control: on `81e21c8` a 12:15 failure with five-minute backoff
+had no cancellable journal row at 12:16. At 12:20 the scan could stage
+the retry and the worker could start it immediately. With early enqueue,
+the row exists at 12:15; cancel at 12:16 and only 12:30 runs. Without
+cancellation the same ID starts at 12:20, not before, and the normal
+12:30 run is unchanged. These are controlled clocks, not timing guarantees.
 Dispatcher tests use a controlled clock and gate the workflow callbacks
 with channels. One keeps a job running through the next scan while an
 unrelated job starts. Another stages ten jobs, holds four slots, and then

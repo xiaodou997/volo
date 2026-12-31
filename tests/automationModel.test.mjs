@@ -125,10 +125,17 @@ test('next-run formatting handles empty and invalid timestamps', () => {
 
 test('attempt state distinguishes a missing outcome from a failure or queued work', () => {
   assert.deepEqual(
-    ['pending', 'running', 'completed', 'failed', 'indeterminate', 'cancelled'].map(attemptLabel),
+    ['pending', 'running', 'completed', 'failed', 'indeterminate', 'cancelled']
+      .map(status => attemptLabel({ status, attempt: 0 })),
     ['排队中', '已开始', '执行完成', '执行失败', '结果待核实', '已取消'],
   );
-  assert.equal(attemptLabel('future-state'), '未知状态');
+  assert.equal(attemptLabel({ status: 'future-state', attempt: 0 }), '未知状态');
+});
+
+test('only pending retries show as waiting, even if their deadline has passed', () => {
+  assert.equal(attemptLabel({ status: 'pending', attempt: 1 }), '等待重试');
+  assert.equal(attemptLabel({ status: 'running', attempt: 1 }), '已开始');
+  assert.equal(attemptLabel({ status: 'cancelled', attempt: 2 }), '已取消');
 });
 
 test('attempt timestamps show the local year and do not invent invalid times', () => {

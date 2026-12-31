@@ -253,7 +253,17 @@ mod tests {
             );
             let page =
                 serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
-            assert_eq!(page["items"][0]["status"], "failed");
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1 + usize::from(retry));
+            let failed = items
+                .iter()
+                .find(|row| row["id"] == claim.occurrence_id)
+                .unwrap();
+            assert_eq!(failed["status"], "failed");
+            if retry {
+                assert_eq!(items[0]["status"], "pending");
+                assert_eq!(items[0]["attempt"], 1);
+            }
             assert_eq!(page["hasUnknown"], false);
 
             let record = history::build_record_with_context(
