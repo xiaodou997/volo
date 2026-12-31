@@ -614,6 +614,15 @@ mod tests {
         dir
     }
 
+    // A parallel subprocess launch can briefly retain a duplicate file
+    // description between fork and exec. Explicitly release the lock for
+    // in-process handoffs. The real exit fixture still skips all cleanup.
+    fn hand_off_owner(dir: &Path, owner: fs::File) -> fs::File {
+        owner.unlock().unwrap();
+        drop(owner);
+        try_scheduler_lock(dir).unwrap()
+    }
+
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 9, 17, hour, minute, 0)
             .single()
@@ -883,9 +892,7 @@ mod tests {
             claim_due_automations(&dir, at(12, 29)).unwrap(),
             vec![retry.clone()]
         );
-        drop(owner);
-
-        let owner = try_scheduler_lock(&dir).unwrap();
+        let owner = hand_off_owner(&dir, owner);
         assert_eq!(recover_interrupted(&dir).unwrap(), 0);
         let resumed = claim_due_automations(&dir, at(12, 31)).unwrap();
         assert_eq!(resumed.len(), 1);
@@ -955,8 +962,7 @@ mod tests {
         assert!(begin_attempt_with_clock(&dir, &retry, || at(12, 29)).unwrap());
         assert!(claim_due_automations(&dir, at(12, 30)).unwrap().is_empty());
         assert_eq!(attempt_status(&dir, &retry), "running");
-        drop(owner);
-        let owner = try_scheduler_lock(&dir).unwrap();
+        let owner = hand_off_owner(&dir, owner);
         assert_eq!(recover_interrupted(&dir).unwrap(), 1);
         let resumed = claim_due_automations(&dir, at(12, 31)).unwrap();
         assert_eq!(resumed.len(), 1);
@@ -1012,15 +1018,13 @@ mod tests {
         let owner = try_scheduler_lock(&dir).unwrap();
         assert!(try_scheduler_lock(&dir).is_err());
         assert_eq!(recover_interrupted(&dir).unwrap(), 0);
-        drop(owner);
-        let owner = try_scheduler_lock(&dir).unwrap();
+        let owner = hand_off_owner(&dir, owner);
         assert_eq!(
             claim_due_automations(&dir, at(12, 16)).unwrap(),
             vec![claim.clone()]
         );
         assert!(begin_attempt(&dir, &claim).unwrap());
-        drop(owner);
-        let _owner = try_scheduler_lock(&dir).unwrap();
+        let _owner = hand_off_owner(&dir, owner);
         assert_eq!(recover_interrupted(&dir).unwrap(), 1);
         assert!(claim_due_automations(&dir, at(12, 16)).unwrap().is_empty());
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
