@@ -16,7 +16,7 @@ use super::{advance_next_run, initial_next_run, is_due, validate_automation, Wor
 use crate::error::{Result, VoloError};
 
 const MAX_PERSISTED_AUTOMATION_ID_BYTES: usize = 128;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 // Trusted schema literals, shared by the v1 CHECK and the journal query.
 // A new status requires a schema migration for existing databases too.
 const ATTEMPT_STATES: [&str; 6] = [
@@ -182,6 +182,13 @@ fn open_store(dir: &Path) -> Result<Connection> {
             ATTEMPT_STATES.join("','")
         ))?;
         import_legacy(&tx, dir)?;
+    }
+    if matches!(version, 0 | 1) {
+        // Additive: existing attempts read as not requested. No history
+        // rewrite or full-table constraint check during startup.
+        tx.execute_batch(
+            "ALTER TABLE attempts ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else if version != SCHEMA_VERSION {
         return Err(VoloError::Other(format!(
@@ -426,6 +433,8 @@ pub struct AttemptSummary {
     due_at: String,
     attempt: u32,
     status: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stop_requested: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -440,7 +449,7 @@ const PAGE_SIZE: usize = 10;
 
 fn page_sql(scoped: bool, unknown_only: bool) -> String {
     const SELECT: &str =
-        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status
+        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status,stop_requested
          FROM attempts";
     match (scoped, unknown_only) {
         (false, false) => format!("{SELECT} WHERE rowid<=?1 ORDER BY rowid DESC LIMIT ?2"),
@@ -525,6 +534,7 @@ pub(super) fn list_attempts(
                 due_at: r.get(4)?,
                 attempt: r.get(5)?,
                 status: r.get(6)?,
+                stop_requested: r.get(7)?,
             })
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -545,6 +555,36 @@ pub(super) fn cancel_pending(dir: &Path, automation_id: &str, attempt_id: &str) 
          WHERE id=?1 AND automation_id=?2 AND status='pending'",
         params![attempt_id, automation_id],
     )? == 1)
+}
+
+/// Request, not confirmation. Only the worker can say whether a step
+/// remained to skip. A terminal commit wins against any later request.
+pub(super) fn request_stop(dir: &Path, automation_id: &str, attempt_id: &str) -> Result<bool> {
+    Ok(open_store(dir)?.execute(
+        "UPDATE attempts SET stop_requested=1 WHERE id=?1 AND automation_id=?2
+         AND status='running' AND stop_requested=0",
+        params![attempt_id, automation_id],
+    )? == 1)
+}
+
+/// Reuse the admission connection for short, independent reads. No
+/// transaction, lock or query cursor spans an external call.
+pub(super) struct StopGate {
+    id: String,
+    db: std::sync::Mutex<Connection>,
+}
+
+impl StopGate {
+    pub(super) fn requested(&self) -> Result<bool> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| VoloError::Other("stop gate unavailable".into()))?;
+        let mut stmt = db.prepare_cached(
+            "SELECT stop_requested FROM attempts WHERE id=?1 AND status='running'",
+        )?;
+        Ok(stmt.query_row([&self.id], |row| row.get(0))?)
+    }
 }
 
 // The OS releases this lock on exit, including a crash. Only a scheduler
@@ -727,10 +767,10 @@ fn pending(db: &Connection, now: DateTime<Utc>, limit: i64) -> Result<Vec<DueAut
 /// A worker claims one occurrence only once it actually has capacity.
 /// Selection and admission share the same write lock; no reservation queue
 /// or extra in-memory ownership map competes with the durable journal.
-pub(super) fn start_next(
+pub(super) fn admit_next(
     dir: &Path,
     clock: impl Fn() -> DateTime<Utc>,
-) -> Result<Option<DueAutomation>> {
+) -> Result<Option<(DueAutomation, StopGate)>> {
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(claim) = pending(&tx, clock(), 1)?.pop() else {
@@ -742,7 +782,19 @@ pub(super) fn start_next(
         return Ok(None);
     }
     tx.commit()?;
-    Ok(Some(claim))
+    let gate = StopGate {
+        id: claim.occurrence_id.clone(),
+        db: std::sync::Mutex::new(db),
+    };
+    Ok(Some((claim, gate)))
+}
+
+#[cfg(test)]
+pub(super) fn start_next(
+    dir: &Path,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<DueAutomation>> {
+    Ok(admit_next(dir, clock)?.map(|(claim, _)| claim))
 }
 
 // Fixtures inspect the pre-admission boundary for interruption and CAS tests.
@@ -798,6 +850,7 @@ fn mark_running(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptOutcome {
     Completed,
+    Stopped,
     /// Eligible for the configured retry policy.
     Failed,
     /// Known failure, but replay would repeat a potentially external effect.
@@ -818,20 +871,27 @@ pub(crate) fn finish_attempt(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = match outcome {
         AttemptOutcome::Completed => "completed",
+        AttemptOutcome::Stopped => "cancelled",
         AttemptOutcome::Failed | AttemptOutcome::FailedNoReplay => "failed",
         AttemptOutcome::Indeterminate => "indeterminate",
     };
-    if tx.execute(
-        "UPDATE attempts SET status=?2 WHERE id=?1 AND status='running'",
-        params![claim.occurrence_id, status],
-    )? != 1
-    {
-        return Err(VoloError::Other(
-            "attempt completion rejected: not running".into(),
-        ));
-    }
+    // Resolve the stop/finish race under the same writer lock as retry
+    // insertion. A late request cannot turn a real outcome into a stop.
+    let stop_requested: bool = tx
+        .query_row(
+            "UPDATE attempts SET status=?2 WHERE id=?1 AND status='running'
+             AND (?2!='cancelled' OR stop_requested=1) RETURNING stop_requested",
+            params![claim.occurrence_id, status],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            VoloError::Other(
+                "attempt completion rejected: not running or stop not requested".into(),
+            )
+        })?;
     let mut retry_record = None;
-    if outcome == AttemptOutcome::Failed {
+    if outcome == AttemptOutcome::Failed && !stop_requested {
         if let Some((mut record, generation)) = read_record(&tx, &claim.automation.id)? {
             if record.automation.enabled && generation == claim.generation {
                 if let Some(policy) = record.automation.retry_policy.as_ref() {
@@ -1824,6 +1884,108 @@ mod tests {
             if started { "running" } else { "cancelled" }
         );
         assert!(start_next(&dir, || at(12, 15)).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn v1_upgrade_preserves_pending_attempts_and_concurrent_openers() {
+        let dir = test_dir();
+        save_automation(&dir, automation("job", 15, true), at(12, 0)).unwrap();
+        let claim = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+        let before = list_automations(&dir).unwrap();
+        // Recreate the exact previous schema, including the two queue indexes.
+        open_store(&dir)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE attempts DROP COLUMN stop_requested; PRAGMA user_version=1;",
+            )
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    barrier.wait();
+                    let page = list_attempts(&dir, None, None, false).unwrap();
+                    assert_eq!(page.items.len(), 1);
+                    assert_eq!(page.items[0].id, claim.occurrence_id);
+                    assert!(!page.items[0].stop_requested);
+                });
+            }
+        });
+        assert_eq!(list_automations(&dir).unwrap(), before);
+        assert!(!request_stop(&dir, "job", &claim.occurrence_id).unwrap());
+        assert_eq!(start_next(&dir, || at(12, 15)).unwrap(), Some(claim));
+        let db = open_store(&dir).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            2
+        );
+        db.pragma_update(None, "user_version", 3).unwrap();
+        assert!(open_store(&dir).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            3
+        );
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_request_survives_a_crash_without_claiming_success_or_crossing_id_reuse() {
+        let dir = test_dir();
+        let job = automation("job", 15, true);
+        save_automation(&dir, job.clone(), at(12, 0)).unwrap();
+        scan_due(&dir, at(12, 15), 4).unwrap();
+        let (first, gate) = admit_next(&dir, || at(12, 15)).unwrap().unwrap();
+        let id = &first.occurrence_id;
+        assert!(!request_stop(&dir, "other", id).unwrap());
+        assert!(!gate.requested().unwrap());
+        assert!(finish_attempt(&dir, &first, AttemptOutcome::Stopped, at(12, 15)).is_err());
+        assert!(request_stop(&dir, "job", id).unwrap());
+        assert!(!request_stop(&dir, "job", id).unwrap());
+        assert!(gate.requested().unwrap());
+        let page = serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+        assert_eq!(page["items"][0]["stopRequested"], true);
+        assert_eq!(page["items"][0]["status"], "running");
+        drop(gate);
+        assert_eq!(recover_interrupted(&dir).unwrap(), 1);
+        assert_eq!(attempt_status(&dir, &first), "indeterminate");
+        delete_automation(&dir, "job").unwrap();
+        save_automation(&dir, job, at(12, 16)).unwrap();
+        scan_due(&dir, at(12, 31), 4).unwrap();
+        let (second, gate) = admit_next(&dir, || at(12, 31)).unwrap().unwrap();
+        assert_ne!(id, &second.occurrence_id);
+        assert!(!request_stop(&dir, "job", id).unwrap());
+        assert!(!gate.requested().unwrap());
+        finish_attempt(&dir, &second, AttemptOutcome::Completed, at(12, 31)).unwrap();
+        assert!(gate.requested().is_err());
+        drop(gate);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_failure_racing_stop_cannot_accept_stop_and_enqueue_retry() {
+        let dir = test_dir();
+        save_automation(&dir, retry_automation("job", 15, 1, 1), at(12, 0)).unwrap();
+        scan_due(&dir, at(12, 15), 4).unwrap();
+        let claim = start_next(&dir, || at(12, 15)).unwrap().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (accepted, scheduled) = std::thread::scope(|s| {
+            let request = s.spawn(|| {
+                barrier.wait();
+                request_stop(&dir, "job", &claim.occurrence_id).unwrap()
+            });
+            barrier.wait();
+            let retry = finish_attempt(&dir, &claim, AttemptOutcome::Failed, at(12, 15)).unwrap();
+            (request.join().unwrap(), retry.is_some())
+        });
+        assert_ne!(accepted, scheduled);
+        assert_eq!(attempt_status(&dir, &claim), "failed");
+        assert_eq!(
+            scan_due(&dir, at(12, 16), 4).unwrap(),
+            usize::from(scheduled)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

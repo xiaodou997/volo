@@ -117,6 +117,8 @@ pub trait WorkflowStepRunner: Send + Sync {
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowExecutionStatus {
     Completed,
+    /// At least one step was skipped; completed steps were not rolled back.
+    Stopped,
     Failed,
     /// An external side effect may have happened; do not retry this occurrence.
     Indeterminate,
@@ -231,12 +233,41 @@ pub async fn execute_workflow(
     input: Value,
     runner: &dyn WorkflowStepRunner,
 ) -> Result<WorkflowExecution> {
+    execute_workflow_guarded(workflow, input, runner, || std::future::ready(Ok(false))).await
+}
+
+/// The last successful gate read admits exactly one step. Never abort an
+/// admitted call: its result, including an unknown effect, takes precedence.
+pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
+    workflow: &Workflow,
+    input: Value,
+    runner: &dyn WorkflowStepRunner,
+    should_stop: impl Fn() -> F,
+) -> Result<WorkflowExecution> {
     validate_workflow(workflow)?;
 
     let mut context = WorkflowContext::new(input);
     let mut steps = Vec::with_capacity(workflow.steps.len());
 
     for step in &workflow.steps {
+        let gate = should_stop().await;
+        if !matches!(gate, Ok(false)) {
+            // Missing state must not admit a new effect or trigger a replay.
+            let (status, error) = match gate {
+                Ok(_) => (WorkflowExecutionStatus::Stopped, None),
+                Err(_) => (
+                    WorkflowExecutionStatus::Indeterminate,
+                    Some("未能核实停止请求，后续步骤未执行，请核实已有操作。".into()),
+                ),
+            };
+            return Ok(WorkflowExecution {
+                workflow_id: workflow.id.clone(),
+                status,
+                steps,
+                output: None,
+                error,
+            });
+        }
         match runner.run(step, &context).await {
             Ok(output) => {
                 context.record(step.id(), output.clone());
@@ -527,6 +558,7 @@ mod tests {
     fn workflow_status_wire_values_keep_legacy_and_indeterminate_distinct() {
         for (wire, status) in [
             ("completed", WorkflowExecutionStatus::Completed),
+            ("stopped", WorkflowExecutionStatus::Stopped),
             ("failed", WorkflowExecutionStatus::Failed),
             ("indeterminate", WorkflowExecutionStatus::Indeterminate),
         ] {

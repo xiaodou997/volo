@@ -98,6 +98,16 @@ pub fn automation_delete(app: AppHandle, automation_id: String) -> Result<()> {
     storage::delete_automation(&storage::automations_dir(&app)?, &automation_id)
 }
 
+#[tauri::command]
+pub async fn automation_request_stop(
+    app: AppHandle,
+    automation_id: String,
+    attempt_id: String,
+) -> Result<bool> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || storage::request_stop(&dir, &automation_id, &attempt_id)).await
+}
+
 /// 为已保存 Workflow 主动发起一次标准后台权限审批。
 ///
 /// 不直接写授权表：Medium / High / Critical 仍走现有 permission-request UI。

@@ -26,8 +26,8 @@ export interface WorkflowOption {
   name: string;
 }
 
-export type WorkflowExecutionStatus = 'completed' | 'failed' | 'indeterminate';
-export type WorkflowStepStatus = WorkflowExecutionStatus;
+export type WorkflowStepStatus = 'completed' | 'failed' | 'indeterminate';
+export type WorkflowExecutionStatus = WorkflowStepStatus | 'stopped';
 export type WorkflowRunSource = 'manual' | 'automation';
 
 // Execution 是后端 IPC 返回的只读展示 DTO。output 对 UI 来说只需要格式化展示，
@@ -158,6 +158,7 @@ export function formatWorkflowRunDuration(durationMs: number): string {
 export function workflowStatusLabel(status: WorkflowExecutionStatus): string {
   switch (status) {
     case 'completed': return '完成';
+    case 'stopped': return '已停止';
     case 'failed': return '失败';
     case 'indeterminate': return '结果未知';
   }

@@ -615,7 +615,7 @@ onMounted(() => {
             <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
             <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
             <li>自动重试默认关闭。开启后，只重试明确失败的任务，且失败前的步骤须全部是内置只读操作。重试不会跨过下次调度。</li>
-            <li>在「查看记录」中可取消尚未开始的重试，不影响下次正常调度。步骤详情见「最近运行」。</li>
+            <li>在「查看记录」中可取消排队或请求停止后续步骤，不会撤回已完成的操作，也不影响下次调度。详情见「最近运行」。</li>
           </ul>
         </div>
 

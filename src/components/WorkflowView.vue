@@ -382,7 +382,10 @@ onMounted(() => {
                 </span>
               </div>
 
-              <div v-if="run.status !== 'completed'" :class="['run-failure', run.status]">
+              <p v-if="run.status === 'stopped'" class="run-stopped">
+                {{ run.steps.length ? '后续步骤已跳过，已完成的操作不会撤回。' : '在第一步开始前已停止。' }}
+              </p>
+              <div v-else-if="run.status !== 'completed'" :class="['run-failure', run.status]">
                 <code>{{ workflowRunFailedStep(run)?.stepId || 'workflow' }}</code>
                 <span>{{ workflowRunErrorText(run) }}</span>
               </div>
@@ -908,6 +911,12 @@ onMounted(() => {
 
 .run-status {
   margin-left: auto;
+}
+
+.run-stopped {
+  margin: 7px 0 0;
+  color: var(--text-secondary);
+  font-size: 11px;
 }
 
 .run-failure {

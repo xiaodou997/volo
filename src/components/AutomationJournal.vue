@@ -49,21 +49,28 @@ watch(() => props.selectedId, id => {
 onUnmounted(() => { revision++; });
 
 async function cancel(item: AutomationAttempt) {
-  if (cancelling.value || item.id !== confirmId.value || item.status !== 'pending') return;
+  const running = item.status === 'running';
+  if (cancelling.value || item.id !== confirmId.value || item.stopRequested) return;
+  if (!running && item.status !== 'pending') return;
   const request = revision;
   cancelling.value = true;
   try {
-    const changed = await invoke<boolean>('automation_cancel_pending', {
+    // Never reinterpret a stale "cancel queued" confirmation as a request
+    // to stop a running workflow. They have different effects and guards.
+    const changed = await invoke<boolean>(running ? 'automation_request_stop' : 'automation_cancel_pending', {
       automationId: item.automationId, attemptId: item.id,
     });
     if (request === revision) {
-      await read(cursors.value, changed ? '已取消这一次，后续计划不变。' : '这次任务已不在队列，未执行取消。');
+      const message = running
+        ? (changed ? '已提交停止请求，请以执行记录中的最终状态为准。' : '任务状态已变化，未重复请求停止。')
+        : (changed ? '已取消这一次，后续计划不变。' : '这次任务已不在队列，未执行取消。');
+      await read(cursors.value, message);
     }
   } catch {
     if (request === revision) {
       confirmId.value = '';
       page.value = null;
-      error.value = '未收到取消确认，请刷新核实状态。';
+      error.value = running ? '未收到停止请求的回执，请刷新核实状态。' : '未收到取消确认，请刷新核实状态。';
     }
   } finally {
     cancelling.value = false;
@@ -97,19 +104,25 @@ async function cancel(item: AutomationAttempt) {
           <p v-if="item.attempt && item.scheduledFor === item.dueAt">旧记录未提供原计划时间</p>
           <p v-else><span>原计划</span> {{ formatAttemptTime(item.scheduledFor) }}</p>
           <p v-if="item.attempt"><span>重试到期</span> {{ formatAttemptTime(item.dueAt) }}</p>
-          <p v-if="item.status === 'running'">已领取，尚无最终结果。</p>
+          <p v-if="item.status === 'running'">{{ item.stopRequested ? '等待当前步骤返回。请刷新记录查看结果。' : '已领取，尚无最终结果。' }}</p>
+          <p v-else-if="item.stopRequested && item.status === 'completed'">任务已执行完成，停止请求未能阻止本次执行。</p>
+          <p v-else-if="item.stopRequested && item.status === 'failed'">本次执行失败，已收到停止请求，不自动重试。</p>
+          <p v-else-if="item.stopRequested && item.status === 'cancelled'">未执行的步骤已跳过，已完成的操作不会撤回。</p>
           <details>
             <summary>执行编号</summary>
             <code>{{ item.id }}</code>
           </details>
-          <template v-if="item.status === 'pending'">
+          <template v-if="item.status === 'pending' || (item.status === 'running' && !item.stopRequested)">
             <div v-if="confirmId === item.id" class="tools">
-              <p>{{ item.attempt ? '取消这次重试？下次正常调度不受影响。' : '只取消这一次，保留后续计划？' }}</p>
+              <p v-if="item.status === 'running'">停止后续步骤？当前步骤会继续，已完成的操作不会撤回。下次正常调度不受影响。</p>
+              <p v-else>{{ item.attempt ? '取消这次重试？下次正常调度不受影响。' : '只取消这一次，保留后续计划？' }}</p>
               <button :disabled="cancelling" @click="confirmId = ''">返回</button>
-              <button class="danger" :disabled="cancelling" @click="cancel(item)">确认取消</button>
+              <button class="danger" :disabled="cancelling" @click="cancel(item)">
+                {{ item.status === 'running' ? '确认请求停止' : '确认取消' }}
+              </button>
             </div>
             <button v-else :disabled="cancelling" @click="confirmId = item.id">
-              {{ item.attempt ? '取消本次重试' : '取消本次排队' }}
+              {{ item.status === 'running' ? '停止后续步骤' : item.attempt ? '取消本次重试' : '取消本次排队' }}
             </button>
           </template>
         </article>

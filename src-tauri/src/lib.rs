@@ -84,6 +84,7 @@ pub fn run() {
             ai::automation::commands::automation_list,
             ai::automation::commands::automation_attempts,
             ai::automation::commands::automation_cancel_pending,
+            ai::automation::commands::automation_request_stop,
             ai::automation::commands::automation_save,
             ai::automation::commands::automation_delete,
             ai::automation::commands::automation_permission_preflight,
