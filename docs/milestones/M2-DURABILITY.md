@@ -46,6 +46,31 @@ are controlled regression fixtures, not reported production incidents.
   Work admitted before the deadline can finish; the next occurrence
   cannot overlap it. Interrupted running retries become indeterminate.
 
+### Missing MCP stdio replies
+
+An MCP server can perform an operation and never reply. The original
+stdio timeout looked like a normal workflow failure, so a configured
+retry could repeat the effect. In an isolated duplex counter fixture,
+the same 12:15 occurrence ran twice at 12:15 and 12:16 and left two
+orphaned senders. With this change the counter advances once, the
+attempt is indeterminate, and no sender remains. A normal reply still
+completes once. The fixture uses a 100 ms injected timeout, a mock
+tool, SQLite and a simulated schedule, not a real third-party service.
+
+Before any byte is written, timing out is still a known non-dispatch.
+After writing starts, a timeout, write failure or lost connection means
+**check the effect before taking further action**. Missing or contradictory
+result/error envelopes also produce an unknown outcome. The scheduled
+occurrence is not automatically retried. A late reply cannot complete
+a different call. Cancelling a caller unregisters its ID, not the remote
+operation; a broken partial line retires that writer rather than corrupting
+the next request. A retired connection requires a fresh connection.
+
+The handshake, explicit RPC/tool errors and normal future occurrences
+keep their existing behavior. This covers stdio, not HTTP or AI backend
+timeouts. It does not make a multi-step workflow atomic: a later known
+failure can still trigger a configured retry from the beginning.
+
 ## Dispatch and capacity
 
 - The old scheduler awaited the slowest workflow in the batch *before*
