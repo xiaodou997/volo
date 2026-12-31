@@ -2,12 +2,14 @@
 //! one durable attempt at a time; there is no second unbounded memory queue.
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
 
 use super::storage::{
-    finish_attempt, scan_due, start_next, AttemptOutcome, AutomationRecord, DueAutomation,
+    finish_attempt, reconcile_abandoned, scan_due, start_next, AttemptOutcome, AutomationRecord,
+    DueAutomation,
 };
 use crate::error::{Result, VoloError};
 
@@ -25,18 +27,50 @@ pub(super) async fn blocking<T: Send + 'static>(
 #[derive(Default)]
 pub(super) struct Dispatcher {
     workers: JoinSet<Result<()>>,
+    abandoned: Arc<Mutex<Vec<String>>>,
+}
+
+// A worker exits on its first failed write. Its slot can leave at most one
+// ID for the scanner. Never do I/O in Drop or retain a workflow payload.
+struct Receipt {
+    id: Option<String>,
+    abandoned: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.abandoned.lock().unwrap().push(id);
+        }
+    }
 }
 
 impl Dispatcher {
+    // Only the scanner removes IDs. Keep the original prefix until
+    // commit has been acknowledged: a worker may append during the
+    // write, and a cancelled scan may lose the blocking task's reply.
+    async fn reconcile(&mut self, dir: &Path) {
+        let ids = self.abandoned.lock().unwrap().clone();
+        let count = ids.len();
+        if count == 0 {
+            return;
+        }
+        let path = dir.to_owned();
+        match blocking(move || reconcile_abandoned(&path, &ids)).await {
+            Ok(changed) => {
+                self.abandoned.lock().unwrap().drain(..count);
+                tracing::warn!(changed, "reconciled interrupted automation workers");
+            }
+            Err(e) => tracing::warn!("automation reconciliation deferred: {e}"),
+        }
+    }
+
     pub(super) async fn scan<C, F, Fut>(&mut self, dir: &Path, clock: C, execute: F) -> Result<()>
     where
         C: Fn() -> DateTime<Utc> + Clone + Send + 'static,
         F: Fn(DueAutomation) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = AttemptOutcome> + Send + 'static,
     {
-        let path = dir.to_owned();
-        let now = clock.clone();
-        let demand = blocking(move || scan_due(&path, now(), MAX_WORKERS)).await?;
         // Reap finished workers only. A slow workflow cannot hold up scans
         // or occupy more than its own slot. A panic is never a retry signal.
         while let Some(result) = self.workers.try_join_next() {
@@ -46,15 +80,32 @@ impl Dispatcher {
                 Err(e) => tracing::warn!("automation worker interrupted: {e}"),
             }
         }
-        for _ in 0..demand.min(MAX_WORKERS - self.workers.len()) {
-            self.workers
-                .spawn(drain(dir.to_owned(), clock.clone(), execute.clone()));
+        self.reconcile(dir).await;
+        let path = dir.to_owned();
+        let now = clock.clone();
+        let demand = blocking(move || scan_due(&path, now(), MAX_WORKERS)).await?;
+        // Keep unresolved IDs charged against capacity if repair fails.
+        // Other slots can still run. A just-finished worker can be counted
+        // twice until reaped; temporarily under-admit rather than overbook.
+        let occupied = self.workers.len() + self.abandoned.lock().unwrap().len();
+        for _ in 0..demand.min(MAX_WORKERS.saturating_sub(occupied)) {
+            self.workers.spawn(drain(
+                dir.to_owned(),
+                clock.clone(),
+                execute.clone(),
+                Arc::clone(&self.abandoned),
+            ));
         }
         Ok(())
     }
 }
 
-async fn drain<C, F, Fut>(dir: PathBuf, clock: C, execute: F) -> Result<()>
+async fn drain<C, F, Fut>(
+    dir: PathBuf,
+    clock: C,
+    execute: F,
+    abandoned: Arc<Mutex<Vec<String>>>,
+) -> Result<()>
 where
     C: Fn() -> DateTime<Utc> + Clone + Send + 'static,
     F: Fn(DueAutomation) -> Fut + Send + 'static,
@@ -63,7 +114,20 @@ where
     loop {
         let path = dir.clone();
         let now = clock.clone();
-        let Some(claim) = blocking(move || start_next(&path, now)).await? else {
+        let lost = Arc::clone(&abandoned);
+        // Arm only after admission commits, in the blocking task itself:
+        // even dropping its reply must leave the committed ID recoverable.
+        let Some((claim, mut receipt)) = blocking(move || {
+            Ok(start_next(&path, now)?.map(|claim| {
+                let receipt = Receipt {
+                    id: Some(claim.occurrence_id.clone()),
+                    abandoned: lost,
+                };
+                (claim, receipt)
+            }))
+        })
+        .await?
+        else {
             return Ok(());
         };
         let outcome = execute(claim.clone()).await;
@@ -71,6 +135,7 @@ where
         let path = dir.clone();
         let result =
             commit_outcome(move || finish_attempt(&path, &claim, outcome, finished)).await?;
+        receipt.id = None;
         if let Some(record) = result {
             if let Some(retry) = record.retry_state {
                 tracing::info!(automation_id = %record.automation.id, retry_attempt = retry.attempt,
@@ -110,7 +175,6 @@ mod tests {
     use crate::ai::automation::{AutomationTrigger, WorkflowAutomation};
     use chrono::TimeZone;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
@@ -179,6 +243,123 @@ mod tests {
         .await
         .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn state(dir: &Path, claim: &DueAutomation) -> String {
+        rusqlite::Connection::open(dir.join("automations.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT status FROM attempts WHERE id=?1",
+                [&claim.occurrence_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_terminal_write_does_not_permanently_block_the_next_occurrence() {
+        let dir = std::env::temp_dir().join(format!("volo-orphan-{}", uuid::Uuid::new_v4()));
+        save(&dir, "job", 15);
+        save(&dir, "other", 20);
+        let minute = Arc::new(AtomicU32::new(15));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pool = Dispatcher::default();
+        scan(&mut pool, &dir, &minute, &tx).await;
+        let (lost, done) = started(&mut rx).await;
+        let db = rusqlite::Connection::open(dir.join("automations.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_write BEFORE UPDATE ON attempts
+             WHEN OLD.automation_id='job' AND OLD.status='running'
+             BEGIN SELECT RAISE(ABORT,'injected terminal failure'); END",
+        )
+        .unwrap();
+        done.send(AttemptOutcome::Completed).unwrap();
+        let result = timeout(WAIT, pool.workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(state(&dir, &lost), "running");
+
+        // Repair is still blocked. Do not lose the ID or block unrelated work.
+        minute.store(20, Ordering::SeqCst);
+        scan(&mut pool, &dir, &minute, &tx).await;
+        let (live, release) = started(&mut rx).await;
+        assert_eq!(live.automation.id, "other");
+        assert_eq!(state(&dir, &lost), "running");
+        db.execute_batch("DROP TRIGGER deny_write").unwrap();
+        drop(db);
+        scan(&mut pool, &dir, &minute, &tx).await;
+        assert_eq!(state(&dir, &lost), "indeterminate");
+        assert_eq!(state(&dir, &live), "running");
+        assert!(rx.try_recv().is_err());
+
+        minute.store(30, Ordering::SeqCst);
+        scan(&mut pool, &dir, &minute, &tx).await;
+        let (next, done) = started(&mut rx).await;
+        assert_eq!(next.automation.id, "job");
+        assert_ne!(next.occurrence_id, lost.occurrence_id);
+        assert_eq!(next.scheduled_for, at(30));
+        assert_eq!(next.retry_attempt, None);
+        done.send(AttemptOutcome::Completed).unwrap();
+        release.send(AttemptOutcome::Completed).unwrap();
+        finish(&mut pool, dir).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropped_workers_reserve_capacity_until_their_ids_are_reconciled() {
+        let dir = std::env::temp_dir().join(format!("volo-dropped-{}", uuid::Uuid::new_v4()));
+        for i in 0..=MAX_WORKERS {
+            save(&dir, &format!("job-{i}"), 15);
+        }
+        let minute = Arc::new(AtomicU32::new(15));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pool = Dispatcher::default();
+        scan(&mut pool, &dir, &minute, &tx).await;
+        let mut live = Vec::new();
+        for _ in 0..MAX_WORKERS {
+            live.push(started(&mut rx).await);
+        }
+
+        // Lose the reply to a successful commit. Never downgrade the
+        // recorded outcome even if its worker subsequently disappears.
+        finish_attempt(&dir, &live[0].0, AttemptOutcome::Completed, at(15)).unwrap();
+        pool.workers.abort_all();
+        timeout(WAIT, async {
+            while let Some(result) = pool.workers.join_next().await {
+                assert!(result.unwrap_err().is_cancelled());
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pool.abandoned.lock().unwrap().len(), MAX_WORKERS);
+        let db = rusqlite::Connection::open(dir.join("automations.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_repair BEFORE UPDATE ON attempts
+             WHEN NEW.status='indeterminate'
+             BEGIN SELECT RAISE(ABORT,'injected repair failure'); END",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            scan(&mut pool, &dir, &minute, &tx).await;
+            assert!(pool.workers.is_empty());
+            assert_eq!(pool.abandoned.lock().unwrap().len(), MAX_WORKERS);
+        }
+        db.execute_batch("DROP TRIGGER deny_repair").unwrap();
+        drop(db);
+        scan(&mut pool, &dir, &minute, &tx).await;
+        let (last, done) = started(&mut rx).await;
+        assert_eq!(last.automation.id, format!("job-{MAX_WORKERS}"));
+        assert!(pool.abandoned.lock().unwrap().is_empty());
+        assert_eq!(state(&dir, &live[0].0), "completed");
+        for (claim, _) in &live[1..] {
+            assert_eq!(state(&dir, claim), "indeterminate");
+        }
+        done.send(AttemptOutcome::Completed).unwrap();
+        finish(&mut pool, dir).await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

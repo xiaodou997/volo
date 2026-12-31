@@ -477,6 +477,23 @@ pub(crate) fn recover_interrupted(dir: &Path) -> Result<usize> {
     )?)
 }
 
+/// While this scheduler is live, never sweep all running rows or infer
+/// abandonment from elapsed time. Only its lost workers' exact attempts
+/// qualify. A terminal commit can have succeeded despite a lost reply.
+pub(super) fn reconcile_abandoned(dir: &Path, ids: &[String]) -> Result<usize> {
+    let mut db = open_store(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut changed = 0;
+    for id in ids {
+        changed += tx.execute(
+            "UPDATE attempts SET status='indeterminate' WHERE id=?1 AND status='running'",
+            [id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 fn enqueue(
     db: &Connection,
     record: &AutomationRecord,
