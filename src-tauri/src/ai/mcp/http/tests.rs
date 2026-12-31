@@ -5,12 +5,25 @@ use tokio::net::{TcpListener, TcpStream};
 // Keep the mock strictly sequential: an unwanted second POST fails the
 // next method/id assertion rather than disappearing in a detached task.
 async fn receive(listener: &TcpListener, method: &str) -> (TcpStream, Value) {
-    timeout(Duration::from_secs(5), read_post(listener, method))
+    let session = (method != "initialize").then_some("sid-123");
+    receive_with_session(listener, method, session).await
+}
+
+async fn receive_with_session(
+    listener: &TcpListener,
+    method: &str,
+    session: Option<&str>,
+) -> (TcpStream, Value) {
+    timeout(Duration::from_secs(5), read_post(listener, method, session))
         .await
         .expect("missing HTTP POST")
 }
 
-async fn read_post(listener: &TcpListener, method: &str) -> (TcpStream, Value) {
+async fn read_post(
+    listener: &TcpListener,
+    method: &str,
+    session: Option<&str>,
+) -> (TcpStream, Value) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(stream);
     let mut headers = String::new();
@@ -20,8 +33,12 @@ async fn read_post(listener: &TcpListener, method: &str) -> (TcpStream, Value) {
     let headers = headers.to_ascii_lowercase();
     if method != "initialize" {
         assert!(headers.starts_with("post /mcp/ "));
-        assert!(headers.contains("mcp-session-id: sid-123\r\n"));
     }
+    let mut sessions = headers
+        .lines()
+        .filter_map(|line| line.strip_prefix("mcp-session-id: "));
+    assert_eq!(sessions.next(), session);
+    assert_eq!(sessions.next(), None);
     let length = headers
         .lines()
         .find_map(|l| l.strip_prefix("content-length: "))
@@ -50,35 +67,43 @@ fn url(listener: &TcpListener) -> String {
     )
 }
 
+async fn serve_handshake(listener: &TcpListener, session: Option<&str>, tool: &str) {
+    let (s, init) = receive(listener, "initialize").await;
+    let ack = json!({"jsonrpc":"2.0","id":init["id"],"result":{
+        "protocolVersion":PROTOCOL_VERSION,"capabilities":{},"serverInfo":{"name":"mock","version":"0"}
+    }});
+    let header = session
+        .map(|sid| format!("Mcp-Session-Id: {sid}\r\n"))
+        .unwrap_or_default();
+    respond(
+        s,
+        "200 OK",
+        &format!("Content-Type: application/json\r\n{header}"),
+        &ack.to_string(),
+    )
+    .await;
+    let (s, notification) =
+        receive_with_session(listener, "notifications/initialized", session).await;
+    assert!(notification.get("id").is_none());
+    respond(s, "202 Accepted", "", "").await;
+    let (s, list) = receive_with_session(listener, "tools/list", session).await;
+    let tools = json!({"jsonrpc":"2.0","id":list["id"],"result":{"tools":[{"name":tool}]}});
+    respond(
+        s,
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &tools.to_string(),
+    )
+    .await;
+}
+
 async fn pair() -> (McpHttpClient, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = url(&listener);
     let server = async {
         let (s, _) = receive(&listener, "initialize").await;
         respond(s, "307 Temporary Redirect", "Location: /mcp/\r\n", "").await;
-        let (s, init) = receive(&listener, "initialize").await;
-        let ack = json!({"jsonrpc":"2.0","id":init["id"],"result":{
-            "protocolVersion":PROTOCOL_VERSION,"capabilities":{},"serverInfo":{"name":"mock","version":"0"}
-        }});
-        respond(
-            s,
-            "200 OK",
-            "Content-Type: application/json\r\nMcp-Session-Id: sid-123\r\n",
-            &ack.to_string(),
-        )
-        .await;
-        let (s, notification) = receive(&listener, "notifications/initialized").await;
-        assert!(notification.get("id").is_none());
-        respond(s, "202 Accepted", "", "").await;
-        let (s, list) = receive(&listener, "tools/list").await;
-        let tools = json!({"jsonrpc":"2.0","id":list["id"],"result":{"tools":[{"name":"ping"}]}});
-        respond(
-            s,
-            "200 OK",
-            "Content-Type: application/json\r\n",
-            &tools.to_string(),
-        )
-        .await;
+        serve_handshake(&listener, Some("sid-123"), "ping").await;
     };
     let (client, ()) = tokio::join!(McpHttpClient::connect(&url), server);
     let client = client.unwrap();
@@ -210,4 +235,110 @@ async fn local_request_failure_is_not_a_lost_reply_or_a_url_leak() {
     client.url = Url::parse("invalid-scheme://example.invalid/?key=private-fixture").unwrap();
     let result = client.call_tool("ping", json!({})).await;
     assert!(matches!(result, Err(VoloError::Other(e)) if !e.contains("private-fixture")));
+}
+
+// Even a success-looking body or a session header on a tool response
+// cannot override its status or replace the initialized session.
+async fn tool_response(stream: TcpStream, msg: &Value, status: &str) {
+    let reply =
+        json!({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":"ok"}]}});
+    respond(
+        stream,
+        status,
+        "Mcp-Session-Id: ignored\r\n",
+        &reply.to_string(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_404_blocks_new_posts_on_that_client_only() {
+    for session in [None, Some("old")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp/", listener.local_addr().unwrap());
+        let (client, ()) = tokio::join!(
+            McpHttpClient::connect(&endpoint),
+            serve_handshake(&listener, session, "ping")
+        );
+        let client = client.unwrap();
+        let answer = async |status: &str| {
+            let (s, msg) = receive_with_session(&listener, "tools/call", session).await;
+            tool_response(s, &msg, status).await;
+        };
+        let call = || client.call_tool("ping", json!({}));
+        let (result, ()) = tokio::join!(call(), answer("404 Not Found"));
+        assert!(matches!(result, Err(VoloError::OutcomeUnknown(e)) if e.contains("404")));
+        if session.is_some() {
+            tokio::select! {
+                _ = listener.accept() => panic!("retired client posted a tool again"),
+                result = call() => assert!(matches!(result, Err(VoloError::Other(_)))),
+            }
+        } else {
+            let (result, ()) = tokio::join!(call(), answer("200 OK"));
+            assert_eq!(result.unwrap(), "ok");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_replacement_is_shared_and_late_replies_stay_with_the_old_client() {
+    use crate::ai::mcp::McpRegistry;
+    use crate::core::config::McpServerConfig;
+    use std::collections::HashMap;
+
+    for late_status in ["404 Not Found", "200 OK"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = McpRegistry::new();
+        let config = McpServerConfig {
+            command: String::new(),
+            args: vec![],
+            env: HashMap::new(),
+            url: format!("http://{}/mcp/", listener.local_addr().unwrap()),
+            enabled: true,
+        };
+        let servers = HashMap::from([("test".into(), config)]);
+        let start = || registry.connect_all(&servers);
+        tokio::join!(start(), serve_handshake(&listener, Some("old"), "ping"));
+
+        let call = || registry.call("mcp__test__ping", json!({}));
+        let mut late = Box::pin(call());
+        let (held, original) = tokio::select! {
+            request = receive_with_session(&listener, "tools/call", Some("old")) => request,
+            _ = &mut late => panic!("first call finished before the reply"),
+        };
+        let expire = async {
+            let (s, msg) = receive_with_session(&listener, "tools/call", Some("old")).await;
+            assert_ne!(msg["id"], original["id"]);
+            tool_response(s, &msg, "404 Not Found").await;
+        };
+        let (result, ()) = tokio::join!(call(), expire);
+        assert!(matches!(result, Err(VoloError::OutcomeUnknown(_))));
+        assert!(registry.specs().is_empty());
+
+        // The next POST must be a fresh initialize with no old session,
+        // not a replay. Four simultaneous starts share the refreshed list.
+        tokio::join!(
+            start(),
+            start(),
+            start(),
+            start(),
+            serve_handshake(&listener, Some("fresh"), "pong")
+        );
+        tool_response(held, &original, late_status).await;
+        if late_status == "200 OK" {
+            assert_eq!(late.await.unwrap(), "ok");
+        } else {
+            assert!(matches!(late.await, Err(VoloError::OutcomeUnknown(_))));
+        }
+        let specs = registry.specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "mcp__test__pong");
+        let succeed = async {
+            let (s, msg) = receive_with_session(&listener, "tools/call", Some("fresh")).await;
+            assert_eq!(msg["params"]["name"], "pong");
+            tool_response(s, &msg, "200 OK").await;
+        };
+        let (result, ()) = tokio::join!(registry.call("mcp__test__pong", json!({})), succeed);
+        assert_eq!(result.unwrap(), "ok");
+    }
 }

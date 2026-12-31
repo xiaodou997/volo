@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::{header, Response, StatusCode, Url};
@@ -18,6 +18,7 @@ pub struct McpHttpClient {
     url: Url,
     http: reqwest::Client,
     session_id: Option<header::HeaderValue>,
+    retired: AtomicBool,
     next_id: AtomicU64,
     tools: Vec<McpToolInfo>,
 }
@@ -44,6 +45,7 @@ impl McpHttpClient {
                 .build()
                 .map_err(http_error)?,
             session_id: None,
+            retired: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             tools: Vec::new(),
         };
@@ -97,6 +99,10 @@ impl McpHttpClient {
         Ok(client)
     }
 
+    pub(super) fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         self.call_tool_with_timeout(name, arguments, CALL_TIMEOUT)
             .await
@@ -108,6 +114,10 @@ impl McpHttpClient {
         arguments: Value,
         limit: Duration,
     ) -> Result<Value> {
+        // The caller may have acquired this client before it was retired.
+        if self.retired() {
+            return Err(VoloError::Other("MCP HTTP 会话已失效，请重新连接".into()));
+        }
         let (id, request) = self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
@@ -122,6 +132,11 @@ impl McpHttpClient {
                     VoloError::OutcomeUnknown(request_error(err))
                 }
             })?;
+            // A 404 on a session-bearing POST retires only this generation.
+            // Keep the original outcome unknown; never replay the tool here.
+            if self.session_id.is_some() && response.status() == StatusCode::NOT_FOUND {
+                self.retired.store(true, Ordering::Release);
+            }
             let msg = read_reply(response, id)
                 .await
                 .map_err(VoloError::OutcomeUnknown)?;

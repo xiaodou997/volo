@@ -77,9 +77,8 @@ setup can try again. App shutdown stops setup and clears the registry.
 After EOF, a **new setup** can replace the stdio connection. A broken
 writer also retires once other outstanding replies have drained. A busy
 writer or a slow reply alone does not restart a server. Reconnecting
-does not send the lost call again. This is not live configuration reload,
-HTTP session renewal, or a guarantee about grandchildren started by a
-third-party command.
+does not send the lost call again. This is not live configuration reload
+or a guarantee about grandchildren started by a third-party command.
 
 On `b280b5f`, four simultaneous startup requests launched four copies of
 one mock stdio service. The registry kept one entry even after the peer
@@ -122,6 +121,22 @@ retry or a false success. The explicit rejection still retried, the three
 successful cases completed, and all cases ran at 12:30. These simulated
 times are not production telemetry. Run the in-tree transport regressions
 with `cargo test --locked --lib ai::mcp::` from `src-tauri`.
+
+### Expired HTTP sessions
+
+For [handshake-based MCP sessions](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management),
+a tool POST carrying a session ID that receives HTTP 404 retires that
+client. The call remains **indeterminate**. The next run's setup shares
+a fresh initialization without the expired ID and reloads the tool list.
+An older in-flight call can still finish, but its reply cannot retire or
+replace the new client. A 404 without a session ID or a 502 does not
+trigger renewal. This is not a migration to the [per-request protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).
+
+In a loopback test on `7c5a86a`, a mock server returning 404 for its
+expired session saw that same ID again at the next scheduled occurrence.
+After this change the 12:15 call is still not retried at 12:16, but
+the 12:30 occurrence uses a new ID and succeeds. The fixture counts
+two tool requests across two occurrences, not a replay during recovery.
 
 ### Scheduled AI requests
 

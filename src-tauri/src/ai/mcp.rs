@@ -83,6 +83,7 @@ fn ready(slot: &Slot) -> Option<&Arc<McpClient>> {
     let client = &slot.get()?.as_ref()?.client;
     match client.as_ref() {
         McpClient::Stdio(conn) if conn.retired() => None,
+        McpClient::Http(conn) if conn.retired() => None,
         _ => Some(client),
     }
 }
