@@ -358,6 +358,99 @@ pub fn delete_automation(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Renderer projection: deliberately no definition, generation or tool data.
+// planned and due are scheduling times, not evidence of execution or delivery.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptSummary {
+    id: String,
+    automation_id: String,
+    workflow_id: String,
+    scheduled_for: String,
+    due_at: String,
+    attempt: u32,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptPage {
+    items: Vec<AttemptSummary>,
+    next_before: Option<String>,
+    has_unknown: bool,
+}
+
+const PAGE_SIZE: usize = 10;
+
+pub(super) fn list_attempts(
+    dir: &Path,
+    automation_id: Option<&str>,
+    before: Option<&str>,
+    unknown_only: bool,
+) -> Result<AttemptPage> {
+    let mut db = open_store(dir)?;
+    let tx = db.transaction()?;
+    let last: i64 = if let Some(cursor) = before {
+        // Resolve the stable attempt ID in this snapshot. Never fall back
+        // to the first page if the old cursor is no longer available.
+        let key: i64 = tx
+            .query_row("SELECT rowid FROM attempts WHERE id=?1", [cursor], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| VoloError::NotFound("记录已变动，请刷新".into()))?;
+        key.saturating_sub(1)
+    } else {
+        i64::MAX
+    };
+    let has_unknown = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE status='indeterminate'
+         AND (?1 IS NULL OR automation_id=?1))",
+        [automation_id],
+        |r| r.get(0),
+    )?;
+    // All filters are fixed SQL; identifiers and cursor values stay bound.
+    let mut sql = String::from(
+        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status
+         FROM attempts WHERE rowid<=?1 AND (?2 IS NULL OR automation_id=?2)",
+    );
+    if unknown_only {
+        sql.push_str(" AND status='indeterminate'");
+    }
+    sql.push_str(" ORDER BY rowid DESC LIMIT ?3");
+    let mut stmt = tx.prepare(&sql)?;
+    let mut items = stmt
+        .query_map(params![last, automation_id, PAGE_SIZE + 1], |r| {
+            Ok(AttemptSummary {
+                id: r.get(0)?,
+                automation_id: r.get(1)?,
+                workflow_id: r.get(2)?,
+                scheduled_for: r.get(3)?,
+                due_at: r.get(4)?,
+                attempt: r.get(5)?,
+                status: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_before = (items.len() > PAGE_SIZE).then(|| items[PAGE_SIZE - 1].id.clone());
+    items.truncate(PAGE_SIZE);
+    Ok(AttemptPage {
+        items,
+        next_before,
+        has_unknown,
+    })
+}
+
+/// Competes with pending → running under SQLite's writer lock. Never
+/// interrupt an in-flight effect or modify another occurrence's cadence.
+pub(super) fn cancel_pending(dir: &Path, automation_id: &str, attempt_id: &str) -> Result<bool> {
+    Ok(open_store(dir)?.execute(
+        "UPDATE attempts SET status='cancelled'
+         WHERE id=?1 AND automation_id=?2 AND status='pending'",
+        params![attempt_id, automation_id],
+    )? == 1)
+}
+
 // The OS releases this lock on exit, including a crash. Only a scheduler
 // holding it may recover running attempts or dispatch work. SQLite remains
 // responsible for transaction isolation with other app/UI processes.
@@ -1306,6 +1399,104 @@ mod tests {
         );
         assert!(claim_due_automations(&dir, at(12, 16)).unwrap().is_empty());
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journal_paginates_by_identity_and_does_not_hide_old_unknown_results() {
+        let dir = test_dir();
+        save_automation(&dir, automation("job", 1, true), at(12, 0)).unwrap();
+        let mut ids = Vec::new();
+        for minute in 1..=12 {
+            let now = at(12, minute);
+            assert_eq!(scan_due(&dir, now, 4).unwrap(), 1);
+            let claim = start_next(&dir, || now).unwrap().unwrap();
+            let outcome = if minute == 1 {
+                AttemptOutcome::Indeterminate
+            } else {
+                AttemptOutcome::Completed
+            };
+            finish_attempt(&dir, &claim, outcome, now).unwrap();
+            ids.push(claim.occurrence_id);
+        }
+        let page = list_attempts(&dir, Some("job"), None, false).unwrap();
+        assert_eq!(page.items.len(), PAGE_SIZE);
+        assert_eq!(page.items[0].id, ids[11]);
+        assert!(page.has_unknown);
+        let cursor = page.next_before.unwrap();
+        assert_eq!(cursor, ids[2]);
+        // A fresh insertion must neither repeat nor displace older items.
+        scan_due(&dir, at(12, 13), 4).unwrap();
+        let older = list_attempts(&dir, Some("job"), Some(&cursor), false).unwrap();
+        assert_eq!(older.items.len(), 2);
+        assert_eq!(older.items[0].id, ids[1]);
+        assert_eq!(older.items[1].id, ids[0]);
+        assert!(older.next_before.is_none());
+        assert!(list_attempts(&dir, None, Some("missing"), false).is_err());
+        let unrelated = list_attempts(&dir, Some("other"), None, false).unwrap();
+        assert!(unrelated.items.is_empty());
+        assert!(!unrelated.has_unknown);
+        delete_automation(&dir, "job").unwrap();
+        let review = list_attempts(&dir, None, None, true).unwrap();
+        assert_eq!(review.items.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&review.items[0]).unwrap(),
+            serde_json::json!({
+                "id":ids[0], "automationId":"job", "workflowId":"workflow-1",
+                "scheduledFor":format_time(at(12,1)), "dueAt":format_time(at(12,1)),
+                "attempt":0, "status":"indeterminate"
+            })
+        );
+        assert!(!cancel_pending(&dir, "job", &ids[0]).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_queued_retry_preserves_lineage_and_next_regular_start() {
+        let dir = test_dir();
+        let retry = stage_retry(&dir);
+        let page = list_attempts(&dir, None, None, false).unwrap();
+        let row = &page.items[0];
+        assert_eq!(row.id, retry.occurrence_id);
+        assert_eq!(row.attempt, 1);
+        assert_eq!(row.scheduled_for, format_time(at(12, 15)));
+        assert_eq!(row.due_at, format_time(at(12, 16)));
+        assert_eq!(row.status, "pending");
+        assert_eq!(page.items[1].status, "failed");
+        assert!(!cancel_pending(&dir, "other", &row.id).unwrap());
+        assert!(cancel_pending(&dir, "job", &row.id).unwrap());
+        assert!(!cancel_pending(&dir, "job", &row.id).unwrap());
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        assert!(start_next(&dir, || at(12, 16)).unwrap().is_none());
+        assert_eq!(scan_due(&dir, at(12, 30), 4).unwrap(), 1);
+        let regular = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+        assert_eq!(regular.retry_attempt, None);
+        assert!(!cancel_pending(&dir, "job", &regular.occurrence_id).unwrap());
+        assert_eq!(attempt_status(&dir, &regular), "running");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn admission_and_cancellation_race_has_exactly_one_winner() {
+        let dir = test_dir();
+        save_automation(&dir, automation("job", 15, true), at(12, 0)).unwrap();
+        let claim = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+        let barrier = std::sync::Barrier::new(2);
+        let (started, cancelled) = std::thread::scope(|s| {
+            let admission = s.spawn(|| {
+                barrier.wait();
+                start_next(&dir, || at(12, 15)).unwrap().is_some()
+            });
+            barrier.wait();
+            let cancelled = cancel_pending(&dir, "job", &claim.occurrence_id).unwrap();
+            (admission.join().unwrap(), cancelled)
+        });
+        assert_ne!(started, cancelled);
+        assert_eq!(
+            attempt_status(&dir, &claim),
+            if started { "running" } else { "cancelled" }
+        );
+        assert!(start_next(&dir, || at(12, 15)).unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

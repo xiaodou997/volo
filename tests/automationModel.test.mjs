@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  attemptLabel,
+  formatAttemptTime,
   automationRetryLabel,
   automationTriggerLabel,
   buildDailyAutomation,
@@ -118,4 +120,21 @@ test('next-run formatting handles empty and invalid timestamps', () => {
   assert.equal(formatAutomationNextRun(), '—');
   assert.equal(formatAutomationNextRun('not-a-date'), 'not-a-date');
   assert.notEqual(formatAutomationNextRun('2026-09-17T12:00:00.000Z'), '2026-09-17T12:00:00.000Z');
+});
+
+
+test('attempt state distinguishes a missing outcome from a failure or queued work', () => {
+  assert.deepEqual(
+    ['pending', 'running', 'completed', 'failed', 'indeterminate', 'cancelled'].map(attemptLabel),
+    ['排队中', '已开始', '执行完成', '执行失败', '结果待核实', '已取消'],
+  );
+  assert.equal(attemptLabel('future-state'), '未知状态');
+});
+
+test('attempt timestamps show the local year and do not invent invalid times', () => {
+  assert.equal(formatAttemptTime('not-a-date'), '时间未知');
+  const sample = '2026-12-31T23:30:00.000Z';
+  const local = new Date(sample);
+  assert.ok(formatAttemptTime(sample).includes(String(local.getFullYear())));
+  assert.ok(formatAttemptTime(sample).includes(String(local.getMinutes()).padStart(2, '0')));
 });

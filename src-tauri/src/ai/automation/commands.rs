@@ -6,7 +6,7 @@ use crate::core::capability::{capability_meta, RiskLevel};
 use crate::core::permission::{enforce_background, PermissionEngine};
 use crate::error::{Result, VoloError};
 
-use super::{preflight, storage, AutomationRecord, WorkflowAutomation};
+use super::{dispatch::blocking, preflight, storage, AutomationRecord, WorkflowAutomation};
 
 fn normalize_background_resource(
     capability: &str,
@@ -54,6 +54,35 @@ fn normalize_background_resource(
 #[tauri::command]
 pub fn automation_list(app: AppHandle) -> Result<Vec<AutomationRecord>> {
     storage::list_automations(&storage::automations_dir(&app)?)
+}
+
+#[tauri::command]
+pub async fn automation_attempts(
+    app: AppHandle,
+    automation_id: Option<String>,
+    before: Option<String>,
+    unknown_only: bool,
+) -> Result<storage::AttemptPage> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || {
+        storage::list_attempts(
+            &dir,
+            automation_id.as_deref(),
+            before.as_deref(),
+            unknown_only,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn automation_cancel_pending(
+    app: AppHandle,
+    automation_id: String,
+    attempt_id: String,
+) -> Result<bool> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || storage::cancel_pending(&dir, &automation_id, &attempt_id)).await
 }
 
 /// 保存 renderer 可编辑的 Automation definition。

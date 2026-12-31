@@ -198,3 +198,40 @@ export function automationRetryLabel(record: AutomationRecord): string {
   }
   return '不重试';
 }
+
+export interface AutomationAttempt {
+  id: string;
+  automationId: string;
+  workflowId: string;
+  scheduledFor: string;
+  dueAt: string;
+  attempt: number;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'indeterminate' | 'cancelled';
+}
+
+export interface AutomationAttemptPage {
+  items: AutomationAttempt[];
+  nextBefore: string | null;
+  hasUnknown: boolean;
+}
+
+export function attemptLabel(status: AutomationAttempt['status']): string {
+  switch (status) {
+    case 'pending': return '排队中';
+    case 'running': return '已开始';
+    case 'completed': return '执行完成';
+    case 'failed': return '执行失败';
+    case 'cancelled': return '已取消';
+    case 'indeterminate': return '结果待核实';
+    default: return '未知状态';
+  }
+}
+
+export function formatAttemptTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '时间未知';
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}

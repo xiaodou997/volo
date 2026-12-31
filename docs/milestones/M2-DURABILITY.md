@@ -119,9 +119,37 @@ an old client start. The migration has not run on a real user profile.
 The internal journal persists only occurrence identity, definition, timing,
 and status, not workflow inputs/outputs or actual screen/clipboard content.
 An interrupted terminal commit leaves the attempt running for restart
-reconciliation. The current Workflow Run History remains a separate
-best-effort audit; journal UI, retention and further live reconciliation are next
-steps, not delivered by this increment.
+reconciliation. Workflow Run History is a separate best-effort audit.
+
+## Inspect and cancel a queued occurrence
+
+In the launcher, type `自动化` or `automation`, then choose **查看记录**.
+The view reads a fresh snapshot on open, filter change, or **刷新记录**,
+not on a timer. Each page contains up to ten attempts, most recently
+enqueued first. A stable attempt ID links to older pages even if new
+attempts arrive. A missing cursor is an error, not a silent page reset.
+
+- The default scope is the selected automation ID, or all IDs if none is
+  selected. **仅当前任务** toggles that filter. History survives deletion;
+  reusing an ID includes earlier definitions. The workflow ID on each row
+  comes from the snapshot at enqueue time, not today's editable form.
+- Only IDs, planned and due times, attempt number and status cross this
+  IPC boundary. The timestamps are shown in local time, not claimed actual
+  execution or notification delivery times. Legacy retries without a known
+  original time show only the retry deadline. A retry intent not yet staged
+  is still on the overview, not a queued attempt.
+- **仅待核实** finds indeterminate outcomes even beyond the first page.
+  Check actual external effects before taking manual action. There is no
+  replay button. An admitted attempt without a terminal record is not a
+  guarantee that a worker is still alive.
+- **取消本次排队** requires confirmation. SQLite compares both IDs and
+  changes only pending to cancelled. If admission won the race, cancellation
+  reports no change. A missing acknowledgement requires a refresh. Running
+  work is never interrupted; the next regular schedule stays intact.
+
+This increment does not delete journal entries, alter the schema, expose
+tool data, or add background polling. Retention and further reconciliation
+remain separate work; unknown outcomes must not be silently discarded.
 
 ## Validation
 
