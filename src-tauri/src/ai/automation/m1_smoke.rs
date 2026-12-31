@@ -21,8 +21,7 @@ use crate::core::permission::{enforce_background, store, Grant, PermissionEngine
 use crate::error::{Result, VoloError};
 
 use super::storage::{
-    begin_attempt, claim_due_automations, finish_attempt, list_automations, save_automation,
-    AttemptOutcome,
+    finish_attempt, list_automations, save_automation, scan_due, start_next, AttemptOutcome,
 };
 use super::{AutomationTrigger, WorkflowAutomation};
 
@@ -329,15 +328,15 @@ async fn m1_real_background_contract_closes_the_loop() {
     };
     save_automation(&automations_dir, automation, at(12, 0)).unwrap();
 
-    let claims = claim_due_automations(&automations_dir, at(12, 15)).unwrap();
-    assert_eq!(claims.len(), 1);
-    let claim = &claims[0];
+    assert_eq!(scan_due(&automations_dir, at(12, 15), 4).unwrap(), 1);
+    let claim = start_next(&automations_dir, || at(12, 15))
+        .unwrap()
+        .unwrap();
     assert_eq!(claim.scheduled_for, at(12, 15));
     assert_eq!(claim.retry_attempt, None);
-    assert!(begin_attempt(&automations_dir, claim).unwrap());
-    assert!(claim_due_automations(&automations_dir, at(12, 15))
+    assert!(start_next(&automations_dir, || at(12, 15))
         .unwrap()
-        .is_empty());
+        .is_none());
     assert_eq!(
         list_automations(&automations_dir).unwrap()[0]
             .parsed_next_run()
@@ -402,7 +401,7 @@ async fn m1_real_background_contract_closes_the_loop() {
     history::record_run(&runs_dir, &record).unwrap();
     finish_attempt(
         &automations_dir,
-        claim,
+        &claim,
         AttemptOutcome::Completed,
         finished_at,
     )

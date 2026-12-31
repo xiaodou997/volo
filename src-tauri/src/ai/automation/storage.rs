@@ -76,7 +76,7 @@ impl AutomationRecord {
 
 /// Scheduler 成功 claim 的一次到期任务。
 /// Original planned time and durable attempt identity; no side effect is allowed
-/// until begin_attempt has committed a pending → running transition.
+/// until the worker has committed a pending → running transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueAutomation {
     pub automation: WorkflowAutomation,
@@ -408,10 +408,9 @@ fn enqueue(
     Ok(())
 }
 
-/// Enqueue due occurrences and advance their schedules in one transaction.
-/// Return durable pending attempts, including ones left before a prior exit.
-/// A caller must perform begin_attempt before any side effect.
-pub fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAutomation>> {
+/// Stage all due work on disk, without materializing the backlog as tasks.
+/// Return only the number of worker slots needed, capped by capacity.
+pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Result<usize> {
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (mut record, generation) in all_records(&tx)? {
@@ -419,6 +418,12 @@ pub fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAu
             continue;
         }
         let next_run = record.parsed_next_run()?;
+        // Already staged rows are counted below, independently of the
+        // definition's next deadline. No per-job SQL lookup is needed when
+        // neither a new regular occurrence nor a retry can be staged.
+        if next_run.is_some_and(|t| !is_due(t, now)) && record.retry_state.is_none() {
+            continue;
+        }
         // A retry cannot outlive its window just because a previous scan
         // staged it. Cancel it in the same transaction as its replacement.
         // A normal pending occurrence and any running attempt keep priority.
@@ -472,38 +477,80 @@ pub fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAu
             }
         }
     }
-    let claimed = {
-        let mut stmt=tx.prepare("SELECT id,generation,planned,attempt,definition FROM attempts WHERE status='pending' AND due<=?1 ORDER BY due,automation_id")?;
-        let rows = stmt.query_map([format_time(now)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, u32>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        let mut claims = Vec::new();
-        for row in rows {
-            let (occurrence_id, generation, planned, attempt, definition) = row?;
-            claims.push(DueAutomation {
-                automation: serde_json::from_str(&definition)?,
-                occurrence_id,
-                generation,
-                scheduled_for: parse_time(&planned)?,
-                retry_attempt: (attempt > 0).then_some(attempt),
-            });
-        }
-        claims
-    };
+    let demand = tx.query_row(
+        "SELECT count(*) FROM (SELECT 1 FROM attempts
+         WHERE status='pending' AND due<=?1 LIMIT ?2)",
+        params![format_time(now), capacity],
+        |row| row.get(0),
+    )?;
     tx.commit()?;
-    Ok(claimed)
+    Ok(demand)
 }
 
-pub(crate) fn begin_attempt(dir: &Path, claim: &DueAutomation) -> Result<bool> {
+// The ready index is (status, due, rowid): FIFO for ties, including after
+// restart, without sorting or loading the whole queue on every admission.
+fn pending(db: &Connection, now: DateTime<Utc>, limit: i64) -> Result<Vec<DueAutomation>> {
+    let mut stmt = db.prepare(
+        "SELECT id,generation,planned,attempt,definition FROM attempts
+         WHERE status='pending' AND due<=?1 ORDER BY due,rowid LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![format_time(now), limit], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, u32>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut claims = Vec::new();
+    for row in rows {
+        let (occurrence_id, generation, planned, attempt, definition) = row?;
+        claims.push(DueAutomation {
+            automation: serde_json::from_str(&definition)?,
+            occurrence_id,
+            generation,
+            scheduled_for: parse_time(&planned)?,
+            retry_attempt: (attempt > 0).then_some(attempt),
+        });
+    }
+    Ok(claims)
+}
+
+/// A worker claims one occurrence only once it actually has capacity.
+/// Selection and admission share the same write lock; no reservation queue
+/// or extra in-memory ownership map competes with the durable journal.
+pub(super) fn start_next(
+    dir: &Path,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<DueAutomation>> {
+    let mut db = open_store(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(claim) = pending(&tx, clock(), 1)?.pop() else {
+        return Ok(None);
+    };
+    if !mark_running(&tx, &claim, clock)? {
+        // For example, the retry expired between scans. Park until a scan
+        // atomically supersedes it instead of hot-looping on the same row.
+        return Ok(None);
+    }
+    tx.commit()?;
+    Ok(Some(claim))
+}
+
+// Fixtures inspect the pre-admission boundary for interruption and CAS tests.
+#[cfg(test)]
+fn claim_due_automations(dir: &Path, now: DateTime<Utc>) -> Result<Vec<DueAutomation>> {
+    scan_due(dir, now, 0)?;
+    pending(&open_store(dir)?, now, -1)
+}
+
+#[cfg(test)]
+fn begin_attempt(dir: &Path, claim: &DueAutomation) -> Result<bool> {
     begin_attempt_with_clock(dir, claim, Utc::now)
 }
 
+#[cfg(test)]
 fn begin_attempt_with_clock(
     dir: &Path,
     claim: &DueAutomation,
@@ -511,11 +558,21 @@ fn begin_attempt_with_clock(
 ) -> Result<bool> {
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let started = mark_running(&tx, claim, now)?;
+    tx.commit()?;
+    Ok(started)
+}
+
+fn mark_running(
+    tx: &rusqlite::Transaction<'_>,
+    claim: &DueAutomation,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<bool> {
     // A retry may have waited for a worker since the last scan. Recheck
     // after taking the write lock, not at scan time. Leave an expired retry
     // pending for the scanner to replace atomically; never run its effects.
     if claim.retry_attempt.is_some() {
-        let Some((record, generation)) = read_record(&tx, &claim.automation.id)? else {
+        let Some((record, generation)) = read_record(tx, &claim.automation.id)? else {
             return Ok(false);
         };
         if generation != claim.generation
@@ -524,13 +581,11 @@ fn begin_attempt_with_clock(
             return Ok(false);
         }
     }
-    let started = tx.execute(
+    Ok(tx.execute(
         "UPDATE attempts SET status='running' WHERE id=?1 AND status='pending'
         AND EXISTS(SELECT 1 FROM automations WHERE id=?2 AND generation=?3)",
         params![claim.occurrence_id, claim.automation.id, claim.generation],
-    )? == 1;
-    tx.commit()?;
-    Ok(started)
+    )? == 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,13 +999,14 @@ mod tests {
         let dir = test_dir();
         let retry = stage_retry(&dir);
         // No intervening scan: all workers were busy from 12:16 to 12:30.
-        assert!(!begin_attempt_with_clock(&dir, &retry, || at(12, 30)).unwrap());
+        assert!(start_next(&dir, || at(12, 30)).unwrap().is_none());
         assert_eq!(attempt_status(&dir, &retry), "pending");
-        let normal = claim_due_automations(&dir, at(12, 30)).unwrap().remove(0);
+        assert_eq!(scan_due(&dir, at(12, 30), 4).unwrap(), 1);
+        let normal = start_next(&dir, || at(12, 30)).unwrap().unwrap();
         assert_eq!(normal.retry_attempt, None);
         assert_eq!(normal.scheduled_for, at(12, 30));
         assert_eq!(attempt_status(&dir, &retry), "cancelled");
-        assert!(begin_attempt(&dir, &normal).unwrap());
+        assert_eq!(attempt_status(&dir, &normal), "running");
         fs::remove_dir_all(dir).unwrap();
     }
 
