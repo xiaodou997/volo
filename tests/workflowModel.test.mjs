@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { effectScope } from 'vue';
+import { useRunHistory } from '../src/workflow/history.ts';
 
 import {
   DEFAULT_WORKFLOW_TEXT,
@@ -13,6 +15,59 @@ import {
   workflowStepLabel,
   workflowStatusLabel,
 } from '../src/workflow/model.ts';
+
+test('overlapping history requests discard stale reads and coalesce a burst into one follow-up', async () => {
+  const scope = effectScope();
+  const reads = [];
+  const history = scope.run(() => useRunHistory(() => {
+    const read = Promise.withResolvers();
+    reads.push(read);
+    return read.promise;
+  }, String));
+
+  const done = history.refreshRunHistory();
+  for (let i = 0; i < 10; i++) void history.refreshRunHistory();
+  assert.equal(reads.length, 1);
+  reads[0].resolve([{ status: 'completed' }]);
+  await Promise.resolve();
+  assert.equal(reads.length, 2);
+  assert.equal(history.historyBusy.value, true);
+  assert.deepEqual(history.runHistory.value, []);
+
+  void history.refreshRunHistory();
+  reads[1].reject('superseded failure');
+  await Promise.resolve();
+  assert.equal(reads.length, 3);
+  assert.equal(history.historyError.value, '');
+  reads[2].resolve([{ status: 'stopped' }]);
+  await done;
+  assert.equal(history.historyBusy.value, false);
+  assert.deepEqual(history.runHistory.value, [{ status: 'stopped' }]);
+  scope.stop();
+});
+
+test('history can retry after a read error and stops refreshing when the editor closes', async () => {
+  const scope = effectScope();
+  let calls = 0;
+  const history = scope.run(() => useRunHistory(async () => {
+    if (++calls === 1) throw 'unavailable';
+    return [{ id: calls }];
+  }, String));
+  await history.refreshRunHistory();
+  assert.equal(history.historyError.value, 'unavailable');
+  assert.equal(history.historyBusy.value, false);
+  await history.refreshRunHistory();
+  assert.equal(history.historyError.value, '');
+  assert.deepEqual(history.runHistory.value, [{ id: 2 }]);
+
+  const pending = history.refreshRunHistory();
+  void history.refreshRunHistory();
+  scope.stop();
+  await pending;
+  await history.refreshRunHistory();
+  assert.equal(calls, 3);
+  assert.deepEqual(history.runHistory.value, [{ id: 2 }]);
+});
 
 test('stopping between steps is not a workflow failure', () => {
   const run = { status: 'stopped', steps: [{ stepId: 'read', status: 'completed' }] };
