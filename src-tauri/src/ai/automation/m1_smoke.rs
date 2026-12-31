@@ -218,6 +218,13 @@ fn permission_engine(root: &Path, name: &str, grants: &[Grant]) -> Arc<Permissio
 #[tokio::test]
 async fn m1_real_background_contract_closes_the_loop() {
     let root = test_root();
+    run_background_fixture(&root).await;
+    // Drop the executor, permission engine and its SQLite audit connection
+    // before teardown: Windows cannot unlink an open database.
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn run_background_fixture(root: &Path) {
     let automations_dir = root.join("automations");
     let workflows_dir = root.join("workflows");
     let runs_dir = root.join("workflow-runs");
@@ -253,8 +260,8 @@ async fn m1_real_background_contract_closes_the_loop() {
             scope: Scope::Always,
         },
     ];
-    let allowed_engine = permission_engine(&root, "allowed-permissions", &grants);
-    let missing_grant_engine = permission_engine(&root, "missing-permissions", &[]);
+    let allowed_engine = permission_engine(root, "allowed-permissions", &grants);
+    let missing_grant_engine = permission_engine(root, "missing-permissions", &[]);
     let manifest_permissions = vec![
         format!("fs.read:{}", dir_resource),
         format!("fs.read:{}", file_resource),
@@ -422,6 +429,4 @@ async fn m1_real_background_contract_closes_the_loop() {
     let persisted_history = serde_json::to_string(&runs[0]).unwrap();
     assert!(!persisted_history.contains("M1 secret payload"));
     assert!(!persisted_history.contains("m1-summary"));
-
-    std::fs::remove_dir_all(root).unwrap();
 }
