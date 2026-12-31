@@ -122,12 +122,6 @@ pub enum WorkflowExecutionStatus {
     Indeterminate,
 }
 
-impl WorkflowExecutionStatus {
-    pub(crate) fn should_retry(self) -> bool {
-        matches!(self, Self::Failed)
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowStepStatus {
@@ -160,6 +154,24 @@ pub struct WorkflowExecution {
     pub output: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl WorkflowExecution {
+    /// Retries start at step one. Only completed, known read-only builtins
+    /// can be repeated. AI calls may be billable; plugin and MCP tools are
+    /// opaque even when their names look like reads. Use the definition that
+    /// actually ran, never a reloaded (possibly edited) workflow.
+    pub(crate) fn can_retry(&self, workflow: &Workflow) -> bool {
+        self.status == WorkflowExecutionStatus::Failed
+            && self.workflow_id == workflow.id
+            && self.steps.iter().enumerate().all(|(index, result)| {
+                result.status != WorkflowStepStatus::Completed
+                    || matches!(workflow.steps.get(index),
+                        Some(WorkflowStep::Tool { id, name, .. })
+                            if *id == result.step_id
+                                && matches!(name.as_str(), "fs_read" | "clipboard_read" | "skill_load"))
+            })
+    }
 }
 
 /// 验证 Workflow 的最小结构约束。
@@ -388,6 +400,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(execution.status, WorkflowExecutionStatus::Completed);
+        assert!(!execution.can_retry(&workflow));
         assert_eq!(execution.steps.len(), 3);
         assert_eq!(execution.output, Some(Value::String("third".to_string())));
         assert!(execution.error.is_none());
@@ -413,6 +426,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(execution.status, WorkflowExecutionStatus::Failed);
+        assert!(execution.can_retry(&workflow));
         assert_eq!(execution.steps.len(), 2);
         assert_eq!(execution.steps[0].status, WorkflowStepStatus::Completed);
         assert_eq!(execution.steps[1].status, WorkflowStepStatus::Failed);
@@ -455,22 +469,58 @@ mod tests {
         }
 
         let runner = UnknownRunner(Mutex::new(vec![]));
-        let execution = execute_workflow(
-            &workflow(&["prepare", "notify", "never"]),
-            Value::Null,
-            &runner,
-        )
-        .await
-        .unwrap();
+        let workflow = workflow(&["prepare", "notify", "never"]);
+        let execution = execute_workflow(&workflow, Value::Null, &runner)
+            .await
+            .unwrap();
         assert_eq!(execution.status, WorkflowExecutionStatus::Indeterminate);
         assert_eq!(execution.steps[0].status, WorkflowStepStatus::Completed);
         assert_eq!(execution.steps[1].status, WorkflowStepStatus::Indeterminate);
         assert_eq!(*runner.0.lock().unwrap(), vec!["prepare", "notify"]);
         assert!(execution.output.is_none());
+        assert!(!execution.can_retry(&workflow));
         assert!(execution.error.unwrap().contains("不要自动重试"));
-        assert!(!execution.status.should_retry());
-        assert!(!WorkflowExecutionStatus::Completed.should_retry());
-        assert!(WorkflowExecutionStatus::Failed.should_retry());
+    }
+
+    #[tokio::test]
+    async fn retry_checks_only_completed_steps_and_defaults_to_no_replay() {
+        let mut wf = workflow(&["first", "middle", "read", "broken", "never"]);
+        // The failed step and unexecuted tail are not part of the prefix.
+        for index in [3, 4] {
+            wf.steps[index] = WorkflowStep::Ai {
+                id: wf.steps[index].id().into(),
+                prompt: "unused".into(),
+            };
+        }
+        for (name, eligible) in [
+            ("fs_read", true),
+            ("clipboard_read", true),
+            ("skill_load", true),
+            ("notification_show", false),
+            ("fs_write", false),
+            ("clipboard_write", false),
+            ("shell_open", false),
+            ("mcp__server__fs_read", false),
+            ("plugin__demo__tool__clipboard_read", false),
+            ("future_tool", false),
+            ("AI", false),
+        ] {
+            wf.steps[1] = if name == "AI" {
+                WorkflowStep::Ai {
+                    id: "middle".into(),
+                    prompt: "mock".into(),
+                }
+            } else {
+                WorkflowStep::Tool {
+                    id: "middle".into(),
+                    name: name.into(),
+                    args: json!({}),
+                }
+            };
+            let runner = RecordingRunner::new(Some("broken"));
+            let run = execute_workflow(&wf, Value::Null, &runner).await.unwrap();
+            assert_eq!(run.can_retry(&wf), eligible, "{name}");
+        }
     }
 
     #[test]

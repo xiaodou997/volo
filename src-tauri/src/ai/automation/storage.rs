@@ -754,7 +754,10 @@ fn mark_running(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptOutcome {
     Completed,
+    /// Eligible for the configured retry policy.
     Failed,
+    /// Known failure, but replay would repeat a potentially external effect.
+    FailedNoReplay,
     Indeterminate,
 }
 
@@ -771,7 +774,7 @@ pub(crate) fn finish_attempt(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = match outcome {
         AttemptOutcome::Completed => "completed",
-        AttemptOutcome::Failed => "failed",
+        AttemptOutcome::Failed | AttemptOutcome::FailedNoReplay => "failed",
         AttemptOutcome::Indeterminate => "indeterminate",
     };
     if tx.execute(

@@ -6,7 +6,7 @@
 //! - OS 进程锁保障唯一 scheduler，重启后 pending 恢复、running 标记 indeterminate；
 //! - 唤醒时领取一个原到期 occurrence，跳过中间 missed slots；
 //! - 扫描不等待长任务；最多 4 个异步执行槽从持久化队列领取任务，同一 Automation 不重叠；
-//! - 未配置 retryPolicy 时保持原行为；配置后按固定 backoff 重试，且 retry 不跨过下一次正常 schedule；
+//! - 仅此前成功的步骤均为已知只读操作时才按策略重试明确失败，且不跨过下次正常调度；
 //! - 缺失 Workflow 不会阻断 scheduler，下一周期仍会继续尝试。
 
 use std::time::Duration;
@@ -18,6 +18,7 @@ use tokio::time::MissedTickBehavior;
 use crate::ai::workflow::commands::{
     history::WorkflowRunContext, load_saved_workflow, run_workflow_background,
 };
+use crate::ai::workflow::{Workflow, WorkflowExecution, WorkflowExecutionStatus};
 use crate::error::VoloError;
 
 use super::dispatch::{blocking, Dispatcher, MAX_WORKERS};
@@ -77,6 +78,15 @@ pub(crate) fn start(app: AppHandle) {
     });
 }
 
+fn attempt_outcome(workflow: &Workflow, execution: &WorkflowExecution) -> AttemptOutcome {
+    match execution.status {
+        WorkflowExecutionStatus::Completed => AttemptOutcome::Completed,
+        WorkflowExecutionStatus::Indeterminate => AttemptOutcome::Indeterminate,
+        WorkflowExecutionStatus::Failed if execution.can_retry(workflow) => AttemptOutcome::Failed,
+        WorkflowExecutionStatus::Failed => AttemptOutcome::FailedNoReplay,
+    }
+}
+
 async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
     let automation_id = claim.automation.id.clone();
     let workflow_id = claim.automation.workflow_id.clone();
@@ -101,24 +111,15 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation) -> AttemptOutcome {
     let run_context =
         WorkflowRunContext::automation(automation_id.clone(), scheduled_for, retry_attempt);
 
-    match run_workflow_background(app, workflow, None, run_context).await {
+    match run_workflow_background(app, &workflow, None, run_context).await {
         Ok(execution) => {
-            let outcome = if execution.status.should_retry() {
-                AttemptOutcome::Failed
-            } else if matches!(
-                execution.status,
-                crate::ai::workflow::WorkflowExecutionStatus::Indeterminate
-            ) {
-                AttemptOutcome::Indeterminate
-            } else {
-                AttemptOutcome::Completed
-            };
+            let outcome = attempt_outcome(&workflow, &execution);
             tracing::info!(
                 automation_id = %automation_id,
                 workflow_id = %workflow_id,
                 scheduled_for = %scheduled_for,
                 retry_attempt = ?retry_attempt,
-                status = ?execution.status,
+                outcome = ?outcome,
                 "automation workflow run finished"
             );
             outcome
@@ -158,9 +159,7 @@ mod tests {
     use crate::ai::automation::{AutomationTrigger, WorkflowAutomation};
     use crate::ai::tool_executor::ToolExecutor;
     use crate::ai::workflow::commands::{history, storage as workflow_storage};
-    use crate::ai::workflow::{
-        execute_workflow, Workflow, WorkflowExecutionStatus, WorkflowStep, WorkflowToolRunner,
-    };
+    use crate::ai::workflow::{execute_workflow, WorkflowStep, WorkflowToolRunner};
     use crate::error::Result;
 
     struct SmokeToolExecutor;
@@ -172,6 +171,9 @@ mod tests {
             args: Value,
         ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
             Box::pin(async move {
+                if name == "reject" {
+                    return Err(VoloError::Other("rejected".into()));
+                }
                 Ok(json!({
                     "tool": name,
                     "args": args,
@@ -199,6 +201,82 @@ mod tests {
     #[test]
     fn scheduler_tick_is_shorter_than_minimum_user_interval() {
         assert!(SCHEDULER_TICK < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn failure_after_an_effect_stays_failed_but_never_replays_the_prefix() {
+        use crate::ai::automation::{storage::list_attempts, AutomationRetryPolicy};
+
+        let tool = |name: &str| WorkflowStep::Tool {
+            id: name.into(),
+            name: name.into(),
+            args: json!({}),
+        };
+        for (prefix, retry) in [
+            (None, true),
+            (Some("fs_read"), true),
+            (Some("notification_show"), false),
+        ] {
+            let dir = test_root();
+            let workflow = Workflow {
+                id: "wf".into(),
+                name: "Retry guard".into(),
+                steps: prefix.into_iter().chain(["reject"]).map(tool).collect(),
+            };
+            let job = WorkflowAutomation {
+                id: "job".into(),
+                workflow_id: workflow.id.clone(),
+                enabled: true,
+                trigger: AutomationTrigger::Interval { every_minutes: 15 },
+                retry_policy: Some(AutomationRetryPolicy {
+                    max_retries: 1,
+                    backoff_minutes: 1,
+                }),
+            };
+            save_automation(&dir, job, at(12, 0)).unwrap();
+            let now = at(12, 15);
+            scan_due(&dir, now, 4).unwrap();
+            let claim = start_next(&dir, || now).unwrap().unwrap();
+            let runner = WorkflowToolRunner::new(&SmokeToolExecutor);
+            let execution = execute_workflow(&workflow, Value::Null, &runner)
+                .await
+                .unwrap();
+            let outcome = attempt_outcome(&workflow, &execution);
+            assert_eq!(
+                finish_attempt(&dir, &claim, outcome, now)
+                    .unwrap()
+                    .is_some(),
+                retry
+            );
+            let page =
+                serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+            assert_eq!(page["items"][0]["status"], "failed");
+            assert_eq!(page["hasUnknown"], false);
+
+            let record = history::build_record_with_context(
+                &workflow,
+                &execution,
+                &WorkflowRunContext::automation("job", now, None),
+                now,
+                now,
+                0,
+            );
+            let encoded = serde_json::to_value(record).unwrap();
+            assert_eq!(encoded.get("retryBlockedByPriorStep").is_some(), !retry);
+            assert!(encoded["steps"][0].get("output").is_none());
+            assert!(
+                !history::build_record(&workflow, &execution, now, now, 0)
+                    .retry_blocked_by_prior_step
+            );
+
+            assert_eq!(scan_due(&dir, at(12, 16), 4).unwrap(), usize::from(retry));
+            // Even when the optional retry isn't taken, the next slot is independent.
+            scan_due(&dir, at(12, 30), 4).unwrap();
+            let next = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+            assert_eq!(next.scheduled_for, at(12, 30));
+            assert_eq!(next.retry_attempt, None);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -288,7 +366,7 @@ mod tests {
         finish_attempt(
             &automations_dir,
             &claim,
-            AttemptOutcome::Completed,
+            attempt_outcome(&persisted, &execution),
             at(12, 15),
         )
         .unwrap();

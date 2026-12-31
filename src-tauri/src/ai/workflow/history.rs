@@ -83,6 +83,8 @@ pub struct WorkflowRunRecord {
     pub finished_at: String,
     pub duration_ms: u64,
     pub status: WorkflowExecutionStatus,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_blocked_by_prior_step: bool,
     pub steps: Vec<WorkflowRunStepRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -205,6 +207,9 @@ pub fn build_record_with_context(
         finished_at: finished_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         duration_ms,
         status: execution.status,
+        retry_blocked_by_prior_step: context.source == WorkflowRunSource::Automation
+            && execution.status == WorkflowExecutionStatus::Failed
+            && !execution.can_retry(workflow),
         steps: execution
             .steps
             .iter()
@@ -330,6 +335,7 @@ mod tests {
         assert!(encoded.get("output").is_none());
         assert!(encoded["steps"][0].get("output").is_none());
         assert_eq!(encoded["durationMs"], 12);
+        assert!(encoded.get("retryBlockedByPriorStep").is_none());
         assert_eq!(record.source, WorkflowRunSource::Manual);
         assert!(record.automation_id.is_none());
         assert!(record.scheduled_for.is_none());

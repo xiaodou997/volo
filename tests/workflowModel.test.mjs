@@ -109,3 +109,18 @@ test('indeterminate workflow history is distinct from failure or success', () =>
   assert.equal(workflowStatusLabel('completed'), '完成');
   assert.equal(workflowStatusLabel('failed'), '失败');
 });
+
+test('an automation blocked from replay explains why without hiding the failing step', () => {
+  const run = {
+    source: 'automation', status: 'failed', retryBlockedByPriorStep: true,
+    steps: [
+      { stepId: 'notify', status: 'completed' },
+      { stepId: 'read', status: 'failed', error: 'permission denied' },
+    ],
+    error: 'workflow failed',
+  };
+  assert.equal(workflowRunFailedStep(run)?.stepId, 'read');
+  assert.match(workflowRunErrorText(run), /本次不自动重试。permission denied$/);
+  assert.equal(workflowRunErrorText({ ...run, source: 'manual' }), 'permission denied');
+  assert.equal(workflowRunErrorText({ ...run, retryBlockedByPriorStep: undefined }), 'permission denied');
+});

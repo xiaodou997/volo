@@ -179,12 +179,12 @@ pub async fn workflow_run(
 /// non-interactive background 模式，因此不会 emit 权限审批或 renderer plugin-tool-call。
 pub(crate) async fn run_workflow_background(
     app: AppHandle,
-    workflow: Workflow,
+    workflow: &Workflow,
     input: Option<Value>,
     run_context: history::WorkflowRunContext,
 ) -> Result<WorkflowExecution> {
-    validate_workflow(&workflow)?;
-    let llm_backend = llm_config_for(&app, &workflow)?
+    validate_workflow(workflow)?;
+    let llm_backend = llm_config_for(&app, workflow)?
         .map(|llm| OpenAiBackend::for_automation(llm.base_url, llm.model, llm.api_key))
         .transpose()?;
     let app_config = app.state::<Config>().get();
@@ -202,7 +202,7 @@ pub(crate) async fn run_workflow_background(
 
     execute_and_record(
         &app,
-        &workflow,
+        workflow,
         input.unwrap_or(Value::Null),
         &executor,
         llm_backend.as_ref(),

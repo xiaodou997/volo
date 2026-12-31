@@ -34,8 +34,8 @@ are controlled regression fixtures, not reported production incidents.
 - Running attempts surviving scheduler ownership loss become indeterminate,
   not automatically retryable. This avoids replay of an unacknowledged
   external effect. It does not provide exactly-once notifications, AI
-  charges, or tool side effects; a known later workflow failure can still
-  be subject to its configured retry policy.
+  charges, or tool side effects. A known failure is eligible for automatic
+  retry only if replaying the completed steps is safe (below).
 - The existing wake policy remains one catch-up occurrence, skipping
   intervening slots (12:15 due, 12:47 scan, label 12:15, next 13:00).
   At the next regular deadline, an unstarted retry expires, whether still
@@ -107,7 +107,7 @@ URL is included in the new transport errors.
   trigger a new automatic attempt.
 - Local configuration, request construction, connection failures and
   ordinary client rejections such as 400/429 retain their existing
-  failure/retry path. A received but unusable model answer (empty string
+  failure classification. A received but unusable model answer (empty string
   or an unexpected tool call) is still a workflow failure. Interactive
   clients and streaming chat are unchanged.
 
@@ -119,9 +119,29 @@ runs (11 cases each, alternating with/without the counter), all six
 uncertain cases skipped the simulated 12:16 retry and still ran at 12:30.
 These are request counts, not evidence of provider billing.
 
-A later **known** failure can still cause a configured retry from step
-one, including earlier effects. None of these guards makes a multi-step
-workflow atomic.
+### Known failure after completed steps
+
+A retry runs the workflow from step one, not from the failed step. The
+scheduler checks the result against the exact definition it ran. A failed
+first step or a failure preceded only by `fs_read`, `clipboard_read` or
+`skill_load` remains eligible for the configured retry policy. Earlier
+successful AI calls, notifications, writes, launches, plugin calls, MCP
+calls and unrecognized tools block replay. A tool name ending in
+`fs_read` does not make a plugin or remote tool a builtin.
+
+The journal still records **failed**, not indeterminate or completed.
+No retry is scheduled; the next regular occurrence is independent.
+Workflow history includes the optional `retryBlockedByPriorStep` flag
+for these scheduled failures. This explanation does not depend on the
+current, possibly edited workflow. Manual runs and old history are
+unchanged. No outputs are saved for resuming a run.
+
+Example: a counter step succeeds, then a loopback AI provider returns
+HTTP 429. With one retry after one minute on a 15-minute schedule, the
+counter used to run at 12:15, 12:16 and 12:30. It now runs at 12:15 and
+12:30 only. Without the counter, the rejection still triggers the 12:16
+retry. This does not roll back a partial run or guarantee that a failing
+tool had no effects of its own. Check prior effects before retrying by hand.
 
 ## Dispatch and capacity
 
