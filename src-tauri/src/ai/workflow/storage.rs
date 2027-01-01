@@ -50,60 +50,38 @@ fn harden_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn write_workflow_file(path: &Path, content: &[u8]) -> Result<()> {
+/// 只在临时文件写完后做一次同目录替换。即使 Windows 拒绝替换，
+/// 也不能先删原件：调度器还要按原路径加载上一次保存的定义。
+fn write_workflow_file(
+    path: &Path,
+    content: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
     let temp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let write_result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        fs::rename(&temp_path, path)?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
 
-        // 尽力同步目录中的 rename 元数据；不支持目录 fsync 的文件系统不阻断保存。
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
-
-    if write_result.is_err() {
+    let mut file = options.open(&temp_path)?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| replace(&temp_path, path)) {
         let _ = fs::remove_file(&temp_path);
+        return Err(error.into());
     }
-    write_result
-}
 
-#[cfg(not(unix))]
-fn write_workflow_file(path: &Path, content: &[u8]) -> Result<()> {
-    let temp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let write_result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-
-        // Windows 的 std::fs::rename 不能覆盖现有文件。先删除旧文件再替换，
-        // 仍然避免直接 truncate 目标文件造成半写 JSON。
-        if path.exists() {
-            fs::remove_file(path)?;
+    // 尽力同步目录中的 rename 元数据；不支持目录 fsync 的文件系统不阻断保存。
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
-        fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
     }
-    write_result
+    Ok(())
 }
 
 pub fn save_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
@@ -113,7 +91,7 @@ pub fn save_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
 
     let path = workflow_path(dir, &workflow.id)?;
     let content = serde_json::to_vec_pretty(workflow)?;
-    write_workflow_file(&path, &content)
+    write_workflow_file(&path, &content, |from, to| fs::rename(from, to))
 }
 
 /// 按 id 读取单个已保存 Workflow，并重新执行结构校验。
@@ -227,11 +205,55 @@ mod tests {
         updated.name = "Daily Note Updated".to_string();
         save_workflow(&dir, &updated).unwrap();
         assert_eq!(load_workflow(&dir, "daily-note").unwrap(), updated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = fs::metadata(workflow_path(&dir, &updated.id).unwrap()).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(list_workflows(&dir).unwrap(), vec![updated]);
 
         delete_workflow(&dir, "daily-note").unwrap();
         assert!(load_workflow(&dir, "daily-note").is_err());
         assert!(list_workflows(&dir).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replace_keeps_previous_definition_readable_and_cleans_up_temp() {
+        let dir = test_dir();
+        let first = workflow("daily", "Original");
+        save_workflow(&dir, &first).unwrap();
+        let path = workflow_path(&dir, &first.id).unwrap();
+        let original = fs::read(&path).unwrap();
+        let bytes = serde_json::to_vec_pretty(&workflow("daily", "Replacement")).unwrap();
+
+        let result = write_workflow_file(&path, &bytes, |temp, dest| {
+            assert_eq!(dest, path);
+            assert_eq!(temp.parent(), dest.parent());
+            assert_eq!(fs::read(temp).unwrap(), bytes);
+            assert_eq!(load_workflow(&dir, "daily").unwrap(), first);
+            assert_eq!(list_workflows(&dir).unwrap(), vec![first.clone()]);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+
+        assert!(
+            matches!(result, Err(VoloError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_cannot_replace_a_directory_and_leaves_no_temp() {
+        let dir = test_dir();
+        let item = workflow("daily", "Example");
+        let path = workflow_path(&dir, &item.id).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(save_workflow(&dir, &item), Err(VoloError::Io(_))));
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
