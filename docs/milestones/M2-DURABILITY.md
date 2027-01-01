@@ -489,11 +489,39 @@ call times, terminal states, earlier history, next deadlines and unchanged
 editor revisions. These are process exits after commit, not power loss,
 actual sleep, elapsed uptime or proof of external delivery.
 
+### Sustained pressure with a controlled clock
+
+From `src-tauri`, expect one passing test:
+
+```sh
+cargo test --locked --lib ai::automation::dispatch::tests::pressure::sustained_pressure_keeps_one_lane_live_and_history_exact -- --exact
+```
+
+Three 15-minute plans hold three of the four workers from minute 15
+through minute 1,441. At each of 24 hourly deadlines, the remaining
+worker must drain six plans in order. The next scan is one minute later.
+The fixture drives the dispatcher and SQLite store, not the OS timer.
+
+| Hourly outcome | Expected behavior |
+| --- | --- |
+| Success, failure after an effect, unknown result | No replay; keep three distinct outcomes. |
+| Stop requested during execution | Keep the stop flag and the worker's cancellation. |
+| Failure with one-minute backoff | Complete one retry with the original scheduled time. |
+| Failure with ten-minute backoff | Cancel during backoff in 12 rounds. In the other 12, skip to the next hour and expire the retry. |
+
+After release, each long-running plan catches up **once**, labelled
+minute 30, not 1,440. Expect 174 workflow calls and 198 journal rows,
+including 24 unstarted retries. Read all pages through the same projection
+as the automation panel. Check each ID, owner, schedule, due time,
+attempt, outcome and stop flag, plus the next deadlines and unchanged
+editor revisions. Channels stand in for workflows. This is a bounded
+regression test, not a day of physical uptime or a throughput benchmark.
+
 ### M2 acceptance checklist
 
 - **Automated:** Match the exact candidate commit to the Linux CI and
-  both Automation Durability jobs. Confirm the parent above ran, not
-  just that the command exited successfully. Include the storage,
+  both Automation Durability jobs. Confirm the restart parent and pressure
+  test ran, not just that the commands exited successfully. Include the storage,
   dispatch, permission, transport and frontend suites; retain failures
   and any skipped checks with their reasons.
 - **Migration rehearsal:** On an isolated copy with external effects

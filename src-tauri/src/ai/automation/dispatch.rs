@@ -182,13 +182,16 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
 
+    mod pressure;
+
     const WAIT: Duration = Duration::from_secs(15);
     type Started = (DueAutomation, oneshot::Sender<AttemptOutcome>);
 
     fn at(minute: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 17, 12, minute, 0)
+        Utc.with_ymd_and_hms(2026, 9, 17, 12, 0, 0)
             .single()
             .unwrap()
+            + chrono::Duration::minutes(minute.into())
     }
 
     fn save(dir: &Path, id: &str, every_minutes: u32) {
