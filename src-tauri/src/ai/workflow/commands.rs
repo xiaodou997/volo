@@ -16,7 +16,7 @@ use crate::error::{Result, VoloError};
 use crate::plugin::manager::PluginState;
 
 use super::{
-    execute_workflow, execute_workflow_guarded, validate_workflow, Workflow, WorkflowExecution,
+    execute_scheduled_workflow, execute_workflow, validate_workflow, Workflow, WorkflowExecution,
     WorkflowStep, WorkflowToolRunner,
 };
 
@@ -247,7 +247,7 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
         || history::workflow_runs_dir(&app),
         workflow,
         run_context,
-        execute_workflow_guarded(workflow, input.unwrap_or(Value::Null), &runner, should_stop),
+        execute_scheduled_workflow(workflow, input.unwrap_or(Value::Null), &runner, should_stop),
     )
     .await
 }

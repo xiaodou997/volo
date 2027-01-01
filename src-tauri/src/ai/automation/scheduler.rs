@@ -186,7 +186,9 @@ mod tests {
     use crate::ai::automation::{AutomationTrigger, WorkflowAutomation};
     use crate::ai::tool_executor::ToolExecutor;
     use crate::ai::workflow::commands::{history, storage as workflow_storage};
-    use crate::ai::workflow::{execute_workflow, WorkflowStep, WorkflowToolRunner};
+    use crate::ai::workflow::{
+        execute_scheduled_workflow, execute_workflow, WorkflowStep, WorkflowToolRunner,
+    };
     use crate::error::Result;
 
     struct SmokeToolExecutor;
@@ -306,7 +308,12 @@ mod tests {
                 Duration::from_secs(60),
             );
             let (execution, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(execute_workflow(&workflow, Value::Null, &runner), server)
+                tokio::join!(
+                    execute_scheduled_workflow(&workflow, Value::Null, &runner, || {
+                        std::future::ready(Ok(false))
+                    }),
+                    server
+                )
             })
             .await
             .unwrap();
@@ -314,6 +321,7 @@ mod tests {
             let outcome = attempt_outcome(&workflow, &run);
             assert_eq!(outcome, expected, "{body}");
             assert_eq!(run.steps.len(), if expected == Completed { 2 } else { 1 });
+            assert!(run.output.is_none() && run.steps.iter().all(|s| s.output.is_none()));
             let audit = history::build_record_with_context(
                 &workflow,
                 &run,
@@ -380,9 +388,12 @@ mod tests {
             scan_due(&dir, now, 4).unwrap();
             let claim = start_next(&dir, || now).unwrap().unwrap();
             let runner = WorkflowToolRunner::new(&SmokeToolExecutor);
-            let execution = execute_workflow(&workflow, Value::Null, &runner)
-                .await
-                .unwrap();
+            let execution = execute_scheduled_workflow(&workflow, Value::Null, &runner, || {
+                std::future::ready(Ok(false))
+            })
+            .await
+            .unwrap();
+            assert!(execution.steps.iter().all(|s| s.output.is_none()));
             let outcome = attempt_outcome(&workflow, &execution);
             assert_eq!(
                 finish_attempt(&dir, &claim, outcome, now)

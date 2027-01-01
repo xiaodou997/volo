@@ -278,6 +278,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_steps_see_the_same_data_but_return_only_the_audit() {
+        use crate::ai::workflow::execute_scheduled_workflow;
+
+        let executor = MockToolExecutor::new();
+        let backend = MockChatBackend::new();
+        let runner = WorkflowToolRunner::with_backend(&executor, &backend);
+        let workflow: Workflow = serde_json::from_value(json!({
+            "id":"mixed", "name":"mixed", "steps":[
+                {"type":"tool","id":"z","name":"fs_read","args":{"data":"${input}"}},
+                {"type":"ai","id":"a","prompt":"summarize"},
+                {"type":"tool","id":"send","name":"notification_show",
+                 "args":{"original":"${steps.z}", "summary":"${previous}"}}
+            ]
+        }))
+        .unwrap();
+        let input = json!({"text":"private-input", "items":[true, null, 3]});
+        let mut manual = execute_workflow(&workflow, input.clone(), &runner)
+            .await
+            .unwrap();
+        let scheduled = execute_scheduled_workflow(&workflow, input.clone(), &runner, || {
+            std::future::ready(Ok(false))
+        })
+        .await
+        .unwrap();
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[..2], calls[2..]);
+        assert_eq!(calls[1].1["original"]["args"]["data"], input);
+        assert_eq!(calls[1].1["summary"], "这是摘要");
+        let prompts = backend.calls.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], prompts[1]);
+        assert!(prompts[1].0[1].contains("private-input"));
+        assert_eq!(manual.status, WorkflowExecutionStatus::Completed);
+        assert_eq!(manual.output, manual.steps.last().unwrap().output);
+        assert!(manual.steps.iter().all(|s| s.output.is_some()));
+        manual.output = None;
+        for step in &mut manual.steps {
+            step.output = None;
+        }
+        assert_eq!(scheduled, manual);
+    }
+
+    #[tokio::test]
     async fn background_ai_timeout_stops_without_scheduling_a_replay() {
         let executor = MockToolExecutor::new();
         let backend = SlowChatBackend;
