@@ -7,7 +7,7 @@ use crate::ai::automation::storage::{
 use crate::ai::automation::{AutomationRetryPolicy, AutomationTrigger, WorkflowAutomation};
 use crate::ai::tool_executor::ToolExecutor;
 use crate::ai::workflow::commands::history;
-use crate::ai::workflow::{execute_workflow_guarded, WorkflowStep, WorkflowToolRunner};
+use crate::ai::workflow::{execute_scheduled_workflow, WorkflowStep, WorkflowToolRunner};
 use crate::error::Result;
 use chrono::{Duration as ChronoDuration, TimeZone};
 use serde_json::{json, Value};
@@ -98,7 +98,7 @@ async fn stop_waits_for_the_admitted_step_and_preserves_its_outcome() {
         if mode == "before" {
             assert!(request_stop(&dir, "job", id).unwrap());
         }
-        let run = execute_workflow_guarded(&workflow, Value::Null, &runner, || async {
+        let run = execute_scheduled_workflow(&workflow, Value::Null, &runner, || async {
             if mode == "gate_error" {
                 return Err(VoloError::Other("fixture".into()));
             }
@@ -122,9 +122,8 @@ async fn stop_waits_for_the_admitted_step_and_preserves_its_outcome() {
         assert_eq!(tool.calls.load(Ordering::SeqCst), calls, "{mode}");
         assert_eq!(execution.status, expected, "{mode}");
         assert_eq!(execution.steps.len(), calls);
-        if expected != Completed {
-            assert!(execution.output.is_none());
-        }
+        assert!(execution.output.is_none());
+        assert!(execution.steps.iter().all(|step| step.output.is_none()));
         let audit = history::build_record_with_context(
             &workflow,
             &execution,

@@ -193,6 +193,34 @@ runs (11 cases each, alternating with/without the counter), all six
 uncertain cases skipped the simulated 12:16 retry and still ran at 12:30.
 These are request counts, not evidence of provider billing.
 
+### Scheduled output lifetime
+
+Manual runs still return the full step timeline and the final result.
+The scheduler consumes statuses, errors and retry evidence, not the tool
+outputs. Both modes run the same steps with the same inputs and stop
+checks. While scheduled work is running, the context keeps one value
+per completed step for later bindings and AI prompts. The previous value
+is looked up by step ID, not by sorting keys. Nothing consumes the final
+step's output, so it never enters the scheduled context. The internal
+receipt no longer holds output payloads while waiting for the audit write.
+This does not change the history format or redact arbitrary error strings.
+
+From `src-tauri`, run `cargo test --locked --lib scheduled_steps_see`.
+The fixture compares manual and scheduled tool arguments, the AI prompt
+and execution metadata. Stop, retry and ambiguous AI response tests also
+exercise the scheduled path. JSON null remains distinct from no prior step.
+
+In a Linux release-mode executor probe against `aefbfa4`, eight synthetic
+steps each returned an object with a small ID and a 1 MiB string. The
+runner checked the previous result and first step on subsequent calls.
+Across 16 alternating pairs of fresh processes, the median process peak
+RSS fell from 20,866 to 9,646 KiB. The median of per-process median run
+times was 5.04 vs 0.90 ms (three warmups, 15 measured calls per process).
+This isolates large payload handling, not a typical file read, actual
+tool latency, UI performance, audit I/O or a device memory guarantee.
+The manual serialization controls showed mixed timings. No manual
+speedup is claimed.
+
 ### Known failure after completed steps
 
 A retry runs the workflow from step one, not from the failed step. The

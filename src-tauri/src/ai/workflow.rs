@@ -1,9 +1,9 @@
 //! Workflow Core
 //!
-//! v1.11 的第一版只提供前台、确定性、顺序执行语义：
+//! 前台与定时工作流共用顺序执行逻辑：
 //! - step 按定义顺序逐个执行
 //! - 首个失败立即终止（fail-fast）
-//! - 不包含 trigger / scheduler / retry / background daemon / DAG
+//! - 调度、重试由调用方负责
 //! - 具体 Tool / AI 执行通过 `WorkflowStepRunner` 注入，核心不依赖 ToolRegistry 或 LLM
 
 pub(crate) mod commands;
@@ -61,20 +61,35 @@ fn default_tool_args() -> Value {
 
 /// 顺序执行过程中提供给 step runner 的只读上下文。
 ///
-/// `previous_output` 支持下一阶段的“使用上一步结果”；`outputs` 则允许按 step id
-/// 读取更早步骤结果。第一版只提供数据，不内置模板替换语法。
-#[derive(Debug, Clone, PartialEq)]
+/// 手动执行直接保留上一步的结果。定时执行通过编号借用已有结果。
+#[derive(Debug, Clone)]
 pub struct WorkflowContext {
     input: Value,
-    previous_output: Option<Value>,
+    previous: Option<Previous>,
     outputs: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+enum Previous {
+    Value(Value),
+    Step(String),
+}
+
+// Context equality reflects the values visible to a runner, not which
+// step produced the previous value.
+impl PartialEq for WorkflowContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+            && self.previous_output() == other.previous_output()
+            && self.outputs == other.outputs
+    }
 }
 
 impl WorkflowContext {
     fn new(input: Value) -> Self {
         Self {
             input,
-            previous_output: None,
+            previous: None,
             outputs: BTreeMap::new(),
         }
     }
@@ -84,7 +99,10 @@ impl WorkflowContext {
     }
 
     pub fn previous_output(&self) -> Option<&Value> {
-        self.previous_output.as_ref()
+        match self.previous.as_ref()? {
+            Previous::Value(value) => Some(value),
+            Previous::Step(id) => self.output(id),
+        }
     }
 
     pub fn output(&self, step_id: &str) -> Option<&Value> {
@@ -96,15 +114,19 @@ impl WorkflowContext {
     }
 
     fn record(&mut self, step_id: &str, output: Value) {
-        self.previous_output = Some(output.clone());
+        self.previous = Some(Previous::Value(output.clone()));
         self.outputs.insert(step_id.to_string(), output);
+    }
+
+    fn record_for_schedule(&mut self, step_id: &str, output: Value) {
+        self.previous = Some(Previous::Step(step_id.to_owned()));
+        self.outputs.insert(step_id.to_owned(), output);
     }
 }
 
 /// Workflow step 的执行适配器。
 ///
-/// 下一阶段会提供生产实现，把 Tool step 接到现有 builtin / plugin / MCP 工具链；
-/// AI step 则后续再接 LLM。测试可以注入纯 mock runner。
+/// Tool 和 AI 步骤共享只读上下文，测试可注入模拟 runner。
 pub trait WorkflowStepRunner: Send + Sync {
     fn run<'a>(
         &'a self,
@@ -132,7 +154,7 @@ pub enum WorkflowStepStatus {
     Indeterminate,
 }
 
-/// 单个 step 的执行结果。失败 step 记录 error，成功 step 记录 output。
+/// 手动执行保留成功步骤的 output。定时执行只返回状态和错误，不携带输出内容。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowStepExecution {
@@ -144,7 +166,7 @@ pub struct WorkflowStepExecution {
     pub error: Option<String>,
 }
 
-/// 一次前台 Workflow 执行结果。
+/// 一次 Workflow 执行结果。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowExecution {
@@ -155,7 +177,7 @@ pub struct WorkflowExecution {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) failed_after_effect: bool,
     pub steps: Vec<WorkflowStepExecution>,
-    /// 仅完整成功时暴露最后一步输出；失败时为 None，避免把部分结果误认为最终结果。
+    /// 仅手动执行完整成功时暴露最后一步输出，避免把部分结果误认为最终结果。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,15 +260,43 @@ pub async fn execute_workflow(
     input: Value,
     runner: &dyn WorkflowStepRunner,
 ) -> Result<WorkflowExecution> {
-    execute_workflow_guarded(workflow, input, runner, || std::future::ready(Ok(false))).await
+    execute_steps(workflow, input, runner, OutputPolicy::Full, || {
+        std::future::ready(Ok(false))
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum OutputPolicy {
+    Full,
+    AuditOnly,
+}
+
+/// Scheduled callers consume status, errors and retry evidence, not output payloads.
+/// Keep bindings available while executing, but release data before audit I/O.
+pub(crate) async fn execute_scheduled_workflow<F: Future<Output = Result<bool>>>(
+    workflow: &Workflow,
+    input: Value,
+    runner: &dyn WorkflowStepRunner,
+    should_stop: impl Fn() -> F,
+) -> Result<WorkflowExecution> {
+    execute_steps(
+        workflow,
+        input,
+        runner,
+        OutputPolicy::AuditOnly,
+        should_stop,
+    )
+    .await
 }
 
 /// The last successful gate read admits exactly one step. Never abort an
 /// admitted call: its result, including an unknown effect, takes precedence.
-pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
+async fn execute_steps<F: Future<Output = Result<bool>>>(
     workflow: &Workflow,
     input: Value,
     runner: &dyn WorkflowStepRunner,
+    outputs: OutputPolicy,
     should_stop: impl Fn() -> F,
 ) -> Result<WorkflowExecution> {
     validate_workflow(workflow)?;
@@ -276,11 +326,22 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
         }
         match runner.run(step, &context).await {
             Ok(output) => {
-                context.record(step.id(), output.clone());
+                let output = match outputs {
+                    OutputPolicy::Full => {
+                        context.record(step.id(), output.clone());
+                        Some(output)
+                    }
+                    OutputPolicy::AuditOnly => {
+                        if steps.len() + 1 < workflow.steps.len() {
+                            context.record_for_schedule(step.id(), output);
+                        }
+                        None
+                    }
+                };
                 steps.push(WorkflowStepExecution {
                     step_id: step.id().to_string(),
                     status: WorkflowStepStatus::Completed,
-                    output: Some(output),
+                    output,
                     error: None,
                 });
             }
@@ -319,7 +380,10 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
         status: WorkflowExecutionStatus::Completed,
         failed_after_effect: false,
         steps,
-        output: context.previous_output().cloned(),
+        output: match outputs {
+            OutputPolicy::Full => context.previous_output().cloned(),
+            OutputPolicy::AuditOnly => None,
+        },
         error: None,
     })
 }
@@ -387,6 +451,24 @@ mod tests {
             name: "Test Workflow".to_string(),
             steps: step_ids.iter().map(|id| tool_step(id)).collect(),
         }
+    }
+
+    #[test]
+    fn previous_output_borrows_the_latest_value_even_when_null() {
+        let mut context = WorkflowContext::new(Value::Null);
+        assert!(context.previous_output().is_none());
+        context.record_for_schedule("z", Value::Null);
+        context.record_for_schedule("a", Value::Null);
+        assert_eq!(context.previous_output(), Some(&Value::Null));
+        assert!(std::ptr::eq(
+            context.previous_output().unwrap(),
+            context.output("a").unwrap()
+        ));
+
+        let mut reversed = WorkflowContext::new(Value::Null);
+        reversed.record("a", Value::Null);
+        reversed.record("z", Value::Null);
+        assert_eq!(context, reversed);
     }
 
     #[test]
