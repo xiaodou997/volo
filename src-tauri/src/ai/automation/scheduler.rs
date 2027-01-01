@@ -103,9 +103,18 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
     let scheduled_for = claim.scheduled_for;
     let retry_attempt = claim.retry_attempt;
 
-    let workflow = match load_saved_workflow(&app, &workflow_id) {
-        Ok(workflow) => workflow,
+    let handle = app.clone();
+    let load = tokio::task::spawn_blocking(move || {
+        load_saved_workflow(&handle, &claim.automation.workflow_id)
+    });
+    let workflow = match load.await {
+        Ok(Ok(workflow)) => workflow,
+        // Losing the worker is not a normal file error or a retry signal.
         Err(error) => {
+            tracing::warn!(%automation_id, %workflow_id, %error, "workflow loader interrupted");
+            return AttemptOutcome::Indeterminate;
+        }
+        Ok(Err(error)) => {
             tracing::warn!(
                 automation_id = %automation_id,
                 workflow_id = %workflow_id,
