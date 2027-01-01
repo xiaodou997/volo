@@ -427,6 +427,64 @@ impl OpenAiBackend {
     }
 }
 
+/// A scheduled AI step requests text only. Check the original envelope before
+/// the interactive parser discards refusal metadata and malformed tool calls.
+/// An unusable answer can still represent provider work; never replay it.
+fn scheduled_answer(payload: &Value) -> Result<ChatResponse> {
+    use VoloError::FailedAfterEffect;
+
+    let unknown = || VoloError::OutcomeUnknown("后台 AI 响应无法确认，请核实服务端用量".into());
+    let choice = &payload["choices"][0];
+    let message = &choice["message"];
+    if !message.is_object()
+        || [payload, choice, message]
+            .iter()
+            .any(|v| !v["error"].is_null())
+        || message.get("role").is_some_and(|role| role != "assistant")
+    {
+        return Err(unknown());
+    }
+
+    // Some compatible servers omit finish_reason entirely. An explicit
+    // incomplete, malformed or unrecognised finish must not pass as text.
+    if let Some(reason) = choice.get("finish_reason") {
+        match reason.as_str() {
+            Some("stop") => {}
+            Some("length") => return Err(FailedAfterEffect("后台 AI 回复被截断")),
+            Some("content_filter") => return Err(FailedAfterEffect("后台 AI 回复被过滤")),
+            Some("tool_calls" | "function_call") => {
+                return Err(FailedAfterEffect("后台 AI 步骤不接受工具调用"));
+            }
+            Some("aborted" | "insufficient_system_resource") => {
+                return Err(FailedAfterEffect("后台 AI 生成中断"));
+            }
+            _ => return Err(unknown()),
+        }
+    }
+    match &message["refusal"] {
+        Value::Null => {}
+        Value::String(text) if text.trim().is_empty() => {}
+        Value::String(_) => return Err(FailedAfterEffect("后台 AI 拒绝回答")),
+        _ => return Err(unknown()),
+    }
+    let calls = &message["tool_calls"];
+    let legacy = &message["function_call"];
+    if (!calls.is_null() && !calls.is_array()) || (!legacy.is_null() && !legacy.is_object()) {
+        return Err(unknown());
+    }
+    if calls.as_array().is_some_and(|list| !list.is_empty()) || !legacy.is_null() {
+        return Err(FailedAfterEffect("后台 AI 步骤不接受工具调用"));
+    }
+    let text = message["content"].as_str().ok_or_else(unknown)?;
+    if text.trim().is_empty() {
+        return Err(FailedAfterEffect("后台 AI 返回了空白内容"));
+    }
+    Ok(ChatResponse {
+        content: Some(text.to_owned()),
+        tool_calls: Vec::new(),
+    })
+}
+
 impl ChatBackend for OpenAiBackend {
     fn chat<'a>(
         &'a self,
@@ -445,24 +503,16 @@ impl ChatBackend for OpenAiBackend {
                 }
             })?;
 
+            if self.scheduled {
+                return scheduled_answer(&payload);
+            }
+
             let message = payload
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c| c.get("message"))
-                .filter(|msg| {
-                    !self.scheduled
-                        || msg["content"].is_string()
-                        || msg["refusal"].is_string()
-                        || msg["tool_calls"]
-                            .as_array()
-                            .is_some_and(|calls| !calls.is_empty())
-                })
                 .ok_or_else(|| {
-                    if self.scheduled {
-                        VoloError::OutcomeUnknown("后台 AI 响应缺少有效消息".into())
-                    } else {
-                        VoloError::Other("LLM response missing choices[0].message".into())
-                    }
+                    VoloError::Other("LLM response missing choices[0].message".into())
                 })?;
 
             let content = message
@@ -529,6 +579,60 @@ impl ChatBackend for OpenAiBackend {
 
             acc.finish()
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+
+    /// A real loopback POST, not an external provider. Read the complete
+    /// request before losing the reply so this isn't a connect error.
+    pub(crate) async fn completion<'a>(
+        status: &'a str,
+        body: &'a str,
+    ) -> (OpenAiBackend, impl Future<Output = ()> + 'a) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = OpenAiBackend::for_automation(
+            format!("http://{}/private-path", listener.local_addr().unwrap()),
+            "mock".into(),
+            "test-key".into(),
+        )
+        .unwrap();
+        let server = async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with("POST /private-path/chat/completions "));
+            let length = headers
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; length];
+            stream.read_exact(&mut buf).await.unwrap();
+            let request: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(request["model"], "mock");
+            assert!(request.get("tools").is_none());
+            if status.is_empty() {
+                return;
+            }
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        };
+        (backend, server)
     }
 }
 
@@ -724,49 +828,8 @@ mod tests {
         assert_eq!(resp.content.as_deref(), Some("完整回答"));
     }
 
-    /// A real loopback POST, not an external provider. Read the complete
-    /// request before losing the reply so this isn't a connect error.
     async fn scheduled_chat(status: &str, body: &str) -> Result<ChatResponse> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = OpenAiBackend::for_automation(
-            format!("http://{}/private-path", listener.local_addr().unwrap()),
-            "mock".into(),
-            "test-key".into(),
-        )
-        .unwrap();
-        let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
-            }
-            assert!(headers.starts_with("POST /private-path/chat/completions "));
-            let length = headers
-                .to_ascii_lowercase()
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut buf = vec![0; length];
-            stream.read_exact(&mut buf).await.unwrap();
-            let request: Value = serde_json::from_slice(&buf).unwrap();
-            assert_eq!(request["model"], "mock");
-            assert!(request.get("tools").is_none());
-            if status.is_empty() {
-                return;
-            }
-            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-            stream
-                .get_mut()
-                .write_all(response.as_bytes())
-                .await
-                .unwrap();
-        };
+        let (backend, server) = fixture::completion(status, body).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (reply, ()) = tokio::join!(backend.chat(&[], &[]), server);
             reply
@@ -819,5 +882,89 @@ mod tests {
         let err = backend.chat(&[], &[]).await.unwrap_err();
         assert!(matches!(err, VoloError::Other(_)));
         assert!(!err.to_string().contains("private-path"));
+    }
+
+    #[tokio::test]
+    async fn interactive_chat_still_returns_tool_calls_to_the_agent() {
+        let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{
+            "content":"reading","tool_calls":[{"id":"one","type":"function",
+            "function":{"name":"fs_read","arguments":"{}"}}]}}]}"#;
+        let (scheduled, server) = fixture::completion("200 OK", body).await;
+        let client = OpenAiBackend::new(scheduled.base_url, scheduled.model, scheduled.api_key);
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(client.chat(&[], &[]), server)
+        })
+        .await
+        .unwrap();
+        let answer = reply.unwrap();
+        assert_eq!(answer.content.as_deref(), Some("reading"));
+        assert_eq!(answer.tool_calls.len(), 1);
+        assert_eq!(answer.tool_calls[0].name, "fs_read");
+    }
+
+    #[test]
+    fn scheduled_text_requires_an_unambiguous_answer() {
+        let parse = |choice: Value| scheduled_answer(&json!({"choices":[choice]}));
+        let text = "  原文\n";
+        for choice in [
+            json!({"message":{"content":text}}),
+            json!({"finish_reason":"stop","message":{"role":"assistant","content":text,
+                "refusal":null,"tool_calls":null,"function_call":null}}),
+            json!({"message":{"content":text,"refusal":"","tool_calls":[]}}),
+        ] {
+            let answer = parse(choice).unwrap();
+            assert_eq!(answer.content.as_deref(), Some(text));
+            assert!(answer.tool_calls.is_empty());
+        }
+        for reason in [
+            "length",
+            "content_filter",
+            "function_call",
+            "tool_calls",
+            "aborted",
+            "insufficient_system_resource",
+        ] {
+            assert!(
+                matches!(
+                    parse(json!({"finish_reason":reason, "message":{"content":text}})),
+                    Err(VoloError::FailedAfterEffect(_))
+                ),
+                "{reason}"
+            );
+        }
+        for message in [
+            json!({"content":""}),
+            json!({"content":" \n "}),
+            json!({"refusal":"private-policy", "content":null}),
+            json!({"refusal":"private-policy", "content":text}),
+            json!({"tool_calls":[{}], "content":text}),
+            json!({"function_call":{"name":"private-fn"}, "content":text}),
+        ] {
+            let err = parse(json!({"message":message})).unwrap_err();
+            assert!(matches!(err, VoloError::FailedAfterEffect(_)));
+            assert!(!err.to_string().contains("private-"));
+        }
+    }
+
+    #[test]
+    fn conflicting_or_malformed_receipts_never_unlock_following_steps() {
+        for choice in [
+            json!({"message":{"content":"partial"},"finish_reason":null}),
+            json!({"message":{"content":"partial"},"finish_reason":"private-code"}),
+            json!({"message":{"content":"partial"},"error":"private-error"}),
+            json!({"message":{"content":"partial","error":"private-error"}}),
+            json!({"message":{"content":"partial","role":"user"}}),
+            json!({"message":{"content":"partial","refusal":{}}}),
+            json!({"message":{"content":"partial","tool_calls":"private-tool"}}),
+            json!({"message":{"content":"partial","function_call":false}}),
+        ] {
+            let err = scheduled_answer(&json!({"choices":[choice]})).unwrap_err();
+            assert!(matches!(err, VoloError::OutcomeUnknown(_)));
+            assert!(!err.to_string().contains("private-"));
+        }
+        assert!(matches!(
+            scheduled_answer(&json!({"error":{}, "choices":[{"message":{"content":"partial"}}]})),
+            Err(VoloError::OutcomeUnknown(_))
+        ));
     }
 }

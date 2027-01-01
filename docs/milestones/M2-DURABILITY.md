@@ -162,11 +162,28 @@ URL is included in the new transport errors.
   redirects or enable reqwest retries. Dropped or unreadable responses,
   missing messages, gateway errors, HTTP 408/499 and redirects do not
   trigger a new automatic attempt.
-- Local configuration, request construction, connection failures and
-  ordinary client rejections such as 400/429 retain their existing
-  failure classification. A received but unusable model answer (empty string
-  or an unexpected tool call) is still a workflow failure. Interactive
-  clients and streaming chat are unchanged.
+- Local configuration, request construction, connection failures and HTTP
+  rejections such as 400/429 retain their previous retry eligibility.
+  Receiving an unusable answer is different from a rejected HTTP request:
+  the provider may already have processed it. Interactive clients and
+  streaming chat are unchanged.
+
+The background AI step asks for text, not tool calls. It checks the raw
+first choice **before** the interactive parser can discard refusal or tool
+metadata. For a 200 response:
+
+| Receipt | This occurrence |
+| --- | --- |
+| Nonblank text, no conflicting fields, `finish_reason: "stop"` or omitted | Continue with the original text. |
+| Blank answer, explicit refusal, tool/function call, truncation, filtering or reported interruption | Failed. Stop without automatically resending. |
+| Missing message, embedded error, malformed metadata or unrecognized/explicitly null finish reason | Indeterminate. Check provider usage before retrying by hand. |
+
+The next normal occurrence is independent. No provider-supplied reason,
+answer or refusal is copied into these errors. For the relevant finish
+signals see the [OpenAI](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+and [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) response schemas.
+Run `cargo test --locked --lib unusable_ai_answers` from `src-tauri` for
+the loopback request, following tool step, audit and SQLite retry checks.
 
 In a Linux loopback fixture, a mock provider read the POST and withheld
 the reply. Previously a one-minute retry repeated both the AI request

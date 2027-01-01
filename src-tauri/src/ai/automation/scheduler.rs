@@ -155,7 +155,7 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
             );
             match error {
                 VoloError::OutcomeUnknown(_) => AttemptOutcome::Indeterminate,
-                VoloError::FailedAfterEffect => AttemptOutcome::FailedNoReplay,
+                VoloError::FailedAfterEffect(_) => AttemptOutcome::FailedNoReplay,
                 _ => AttemptOutcome::Failed,
             }
         }
@@ -228,6 +228,121 @@ mod tests {
     #[test]
     fn scheduler_tick_is_shorter_than_minimum_user_interval() {
         assert!(SCHEDULER_TICK < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn unusable_ai_answers_stop_the_workflow_without_repeating_the_request() {
+        use crate::ai::automation::AutomationRetryPolicy;
+        use crate::ai::llm::fixture;
+        use AttemptOutcome::{Completed, Failed, FailedNoReplay, Indeterminate};
+
+        let workflow = Workflow {
+            id: "wf".into(),
+            name: "Summary".into(),
+            steps: vec![
+                WorkflowStep::Ai {
+                    id: "ask".into(),
+                    prompt: "private-prompt".into(),
+                },
+                WorkflowStep::Tool {
+                    id: "notify".into(),
+                    name: "notification_show".into(),
+                    args: json!({}),
+                },
+            ],
+        };
+        for (status, body, expected) in [
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"content":" "}}]}"#,
+                FailedNoReplay,
+            ),
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"refusal":"private-refusal"}}]}"#,
+                FailedNoReplay,
+            ),
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"tool_calls":[{}],"content":"private-text"}}]}"#,
+                FailedNoReplay,
+            ),
+            (
+                "200 OK",
+                r#"{"choices":[{"finish_reason":"length","message":{"content":"private-text"}}]}"#,
+                FailedNoReplay,
+            ),
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"private-text"}}],"error":"private-error"}"#,
+                Indeterminate,
+            ),
+            ("429 Too Many Requests", "private-error", Failed),
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"private-text"}}]}"#,
+                Completed,
+            ),
+        ] {
+            let dir = test_root();
+            let job = WorkflowAutomation {
+                id: "job".into(),
+                workflow_id: workflow.id.clone(),
+                enabled: true,
+                trigger: AutomationTrigger::Interval { every_minutes: 15 },
+                retry_policy: Some(AutomationRetryPolicy {
+                    max_retries: 1,
+                    backoff_minutes: 1,
+                }),
+            };
+            save_automation(&dir, job, at(12, 0)).unwrap();
+            let now = at(12, 15);
+            scan_due(&dir, now, 4).unwrap();
+            let claim = start_next(&dir, || now).unwrap().unwrap();
+            let (backend, server) = fixture::completion(status, body).await;
+            let runner = WorkflowToolRunner::with_backend_timeout(
+                &SmokeToolExecutor,
+                &backend,
+                Duration::from_secs(60),
+            );
+            let (execution, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(execute_workflow(&workflow, Value::Null, &runner), server)
+            })
+            .await
+            .unwrap();
+            let run = execution.unwrap();
+            let outcome = attempt_outcome(&workflow, &run);
+            assert_eq!(outcome, expected, "{body}");
+            assert_eq!(run.steps.len(), if expected == Completed { 2 } else { 1 });
+            let audit = history::build_record_with_context(
+                &workflow,
+                &run,
+                &WorkflowRunContext::automation("job", now, None),
+                now,
+                now,
+                0,
+            );
+            assert!(!audit.retry_blocked_by_prior_step);
+            assert!(!serde_json::to_string(&audit).unwrap().contains("private-"));
+            if expected == FailedNoReplay {
+                assert_eq!(audit.status, WorkflowExecutionStatus::Failed);
+                let detail = audit.error.unwrap();
+                assert!(detail.contains("后台 AI") && detail.contains("不自动重试"));
+            }
+            let retry = expected == Failed;
+            assert_eq!(
+                finish_attempt(&dir, &claim, outcome, now)
+                    .unwrap()
+                    .is_some(),
+                retry
+            );
+            assert_eq!(scan_due(&dir, at(12, 16), 4).unwrap(), usize::from(retry));
+            scan_due(&dir, at(12, 30), 4).unwrap();
+            let next = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+            assert_eq!(next.scheduled_for, at(12, 30));
+            assert!(next.retry_attempt.is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
