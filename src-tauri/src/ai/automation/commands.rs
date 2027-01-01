@@ -89,13 +89,18 @@ pub async fn automation_cancel_pending(
 /// 保存 renderer 可编辑的 Automation definition。
 /// `nextRunAt` 由后端根据旧记录和当前时间计算，renderer 无法直接覆盖。
 #[tauri::command]
-pub fn automation_save(app: AppHandle, automation: WorkflowAutomation) -> Result<AutomationRecord> {
-    storage::save_automation(&storage::automations_dir(&app)?, automation, Utc::now())
+pub async fn automation_save(
+    app: AppHandle,
+    automation: WorkflowAutomation,
+) -> Result<AutomationRecord> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || storage::save_automation(&dir, automation, Utc::now())).await
 }
 
 #[tauri::command]
-pub fn automation_delete(app: AppHandle, automation_id: String) -> Result<()> {
-    storage::delete_automation(&storage::automations_dir(&app)?, &automation_id)
+pub async fn automation_delete(app: AppHandle, automation_id: String) -> Result<()> {
+    let dir = storage::automations_dir(&app)?;
+    blocking(move || storage::delete_automation(&dir, &automation_id)).await
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { effectScope, ref } from 'vue';
 import { useAutomationPreflight } from '../src/automation/preflight.ts';
+import { useAutomationRecords } from '../src/automation/records.ts';
 
 import {
   attemptLabel,
@@ -238,4 +239,99 @@ test('mismatched, deselected, and disposed workflow checks never publish readine
   requests[2].resolve({ workflowId: 'b', ready: true });
   await Promise.resolve();
   assert.equal(preflight.value, null);
+});
+
+async function recordsFixture() {
+  const a = buildIntervalAutomation('a', 'original', 10, true);
+  const b = buildIntervalAutomation('b', 'new', 30, true);
+  const calls = [];
+  const store = {
+    list: async () => [a],
+    save: async (record) => record,
+    remove: async () => {},
+  };
+  const state = useAutomationRecords({
+    list() { calls.push('list'); return store.list(); },
+    save(record) { calls.push('save:' + record.id); return store.save(record); },
+    remove(id) { calls.push('remove:' + id); return store.remove(id); },
+  }, String);
+  await state.refreshOverview();
+  state.selectedAutomationId.value = a.id;
+  store.list = async () => { throw 'read failed'; };
+  return { ...state, a, b, store, calls };
+}
+
+test('Save As selects the acknowledged record before reread; recovery never writes again', async () => {
+  const f = await recordsFixture();
+  const read = Promise.withResolvers();
+  const saved = { ...f.b, nextRunAt: '2027-01-01T12:30:00Z' };
+  f.store.save = async () => saved;
+  f.store.list = () => read.promise;
+  const pending = f.saveRecord(f.b);
+  await Promise.resolve();
+  assert.equal(f.busy.value, true);
+  assert.equal(f.status.value, '已另存为 b');
+  assert.equal(f.selectedRecord.value, saved);
+  assert.deepEqual(f.records.value, [f.a, saved]);
+  await f.saveRecord(f.b);
+  await f.refreshOverview();
+  read.reject('read failed');
+  await pending;
+
+  assert.equal(f.overviewError.value, 'read failed');
+  assert.equal(f.busy.value, false);
+  assert.equal(f.status.value, '已另存为 b');
+  f.store.list = async () => [f.a, saved];
+  await f.refreshOverview();
+  assert.equal(f.overviewError.value, '');
+  assert.equal(f.selectedAutomationId.value, 'b');
+  assert.deepEqual(f.calls, ['list', 'save:b', 'list', 'list']);
+});
+
+test('a same-ID edit replaces the old option even if the list is unavailable', async () => {
+  const f = await recordsFixture();
+  const updated = { ...f.a, enabled: false };
+  await f.saveRecord(updated);
+  assert.deepEqual(f.records.value, [updated]);
+  assert.equal(f.selectedRecord.value, updated);
+  assert.equal(f.status.value, '已保存 a');
+  assert.equal(f.overviewError.value, 'read failed');
+  f.store.list = async () => [];
+  await f.refreshOverview();
+  assert.equal(f.selectedAutomationId.value, '');
+  assert.deepEqual(f.calls, ['list', 'save:a', 'list', 'list']);
+});
+
+test('a deleted automation is not actionable during a read outage or retried on recovery', async () => {
+  const f = await recordsFixture();
+  let resets = 0;
+  await f.deleteRecord(() => resets++);
+  assert.equal(f.status.value, '已删除 a');
+  assert.equal(f.selectedAutomationId.value, '');
+  assert.equal(f.selectedRecord.value, null);
+  assert.deepEqual(f.records.value, []);
+  await f.deleteRecord(() => resets++);
+  await f.refreshOverview();
+  assert.equal(f.overviewError.value, 'read failed');
+  assert.equal(f.status.value, '已删除 a');
+  f.store.list = async () => [f.b];
+  await f.refreshOverview();
+  assert.deepEqual(f.records.value, [f.b]);
+  assert.equal(f.overviewError.value, '');
+  assert.equal(resets, 1);
+  assert.deepEqual(f.calls, ['list', 'remove:a', 'list', 'list', 'list']);
+});
+
+test('rejected writes leave the prior selection and draft intact without a false receipt', async () => {
+  const f = await recordsFixture();
+  f.store.save = f.store.remove = async () => { throw new Error('no receipt'); };
+  f.status.value = 'earlier success';
+  await assert.rejects(f.saveRecord(f.b), /no receipt/);
+  assert.equal(f.status.value, '');
+  await assert.rejects(f.deleteRecord(() => assert.fail('draft reset')), /no receipt/);
+  assert.equal(f.status.value, '');
+  assert.equal(f.busy.value, false);
+  assert.equal(f.selectedRecord.value, f.a);
+  assert.equal(f.overviewError.value, '');
+  assert.deepEqual(f.calls, ['list', 'save:b', 'remove:a']);
 });
