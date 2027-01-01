@@ -342,3 +342,62 @@ async fn session_replacement_is_shared_and_late_replies_stay_with_the_old_client
         assert_eq!(result.unwrap(), "ok");
     }
 }
+
+#[tokio::test]
+async fn cold_workflow_setup_keeps_all_matching_aliases_and_skips_unrelated_servers() {
+    use crate::ai::mcp::McpRegistry;
+    use crate::core::config::McpServerConfig;
+    use std::collections::HashMap;
+
+    let bind = || TcpListener::bind("127.0.0.1:0");
+    let first = bind().await.unwrap();
+    let second = bind().await.unwrap();
+    let unrelated = bind().await.unwrap();
+    let config = |listener: &TcpListener, enabled| McpServerConfig {
+        command: String::new(),
+        args: vec![],
+        env: HashMap::new(),
+        url: format!("http://{}/mcp/", listener.local_addr().unwrap()),
+        enabled,
+    };
+    let servers = HashMap::from([
+        ("team.ops".into(), config(&first, true)),
+        ("team_ops".into(), config(&second, true)),
+        ("team ops".into(), config(&unrelated, false)),
+        ("team_ops_extra".into(), config(&unrelated, true)),
+    ]);
+    let registry = McpRegistry::new();
+    let names = ["mcp__team_ops__read_raw", "mcp__team_ops__list__versions"];
+    let setup = || registry.connect_for_tools(names.into_iter(), || servers.clone());
+    // Separate setup callers share the same two cold handshakes, in either order.
+    tokio::select! {
+        biased;
+        _ = unrelated.accept() => panic!("unexpected workflow connection"),
+        _ = async {
+            tokio::join!(
+                setup(), setup(),
+                serve_handshake(&first, Some("sid-123"), "read.raw"),
+                serve_handshake(&second, Some("sid-123"), "list__versions")
+            );
+        } => {}
+    }
+    assert_eq!(registry.connection_count(), 2);
+    for (name, listener, raw) in [
+        (names[0], &first, "read.raw"),
+        (names[1], &second, "list__versions"),
+    ] {
+        let server = async {
+            let (s, msg) = receive(listener, "tools/call").await;
+            assert_eq!(msg["params"]["name"], raw);
+            tool_response(s, &msg, "200 OK").await;
+        };
+        let (result, ()) = tokio::join!(registry.call(name, json!({})), server);
+        assert_eq!(result.unwrap(), "ok");
+    }
+    // Later discovery still starts the remaining enabled service.
+    tokio::join!(
+        registry.connect_all(&servers),
+        serve_handshake(&unrelated, Some("sid-123"), "extra")
+    );
+    assert_eq!(registry.connection_count(), 3);
+}

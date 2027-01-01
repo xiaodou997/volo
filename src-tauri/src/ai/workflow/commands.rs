@@ -152,6 +152,21 @@ pub async fn workflow_list_runs(
     workflow_io(move || history::list_runs(&dir, workflow_id.as_deref())).await
 }
 
+// Only tool arguments support bindings. AI steps never receive a tool list.
+fn step_tools(workflow: &Workflow) -> impl Iterator<Item = &str> {
+    workflow.steps.iter().filter_map(|step| match step {
+        WorkflowStep::Tool { name, .. } => Some(name.as_str()),
+        WorkflowStep::Ai { .. } => None,
+    })
+}
+
+async fn prepare_mcp(app: &AppHandle, mcp: &McpRegistry, workflow: &Workflow) {
+    mcp.connect_for_tools(step_tools(workflow), || {
+        app.state::<Config>().get().mcp_servers
+    })
+    .await;
+}
+
 /// 前台手动执行一个 Workflow。
 #[tauri::command]
 pub async fn workflow_run(
@@ -162,12 +177,9 @@ pub async fn workflow_run(
     validate_workflow(&workflow)?;
     let llm_backend = llm_config_for(&app, &workflow)?
         .map(|llm| OpenAiBackend::new(llm.base_url, llm.model, llm.api_key));
-    let app_config = app.state::<Config>().get();
     let principal = workflow_principal(&workflow.id);
     let mcp = app.state::<McpRegistry>();
-
-    // 与 Agent 相同：MCP 连接按配置幂等建立，单 server 失败由 Registry warn + skip。
-    mcp.connect_all(&app_config.mcp_servers).await;
+    prepare_mcp(&app, &mcp, &workflow).await;
 
     let engine = app.state::<PermissionEngine>();
     let plugins = app.state::<PluginState>();
@@ -209,10 +221,9 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
     let llm_backend = llm_config_for(&app, workflow)?
         .map(|llm| OpenAiBackend::for_automation(llm.base_url, llm.model, llm.api_key))
         .transpose()?;
-    let app_config = app.state::<Config>().get();
     let principal = workflow_principal(&workflow.id);
     let mcp = app.state::<McpRegistry>();
-    mcp.connect_all(&app_config.mcp_servers).await;
+    prepare_mcp(&app, &mcp, workflow).await;
 
     let engine = app.state::<PermissionEngine>();
     let executor = BackgroundToolExecutor {
@@ -240,6 +251,36 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_explicit_tool_steps_trigger_mcp_setup() {
+        let mut workflow: Workflow = serde_json::from_value(serde_json::json!({
+            "id":"local","name":"local","steps":[
+                {"id":"a","type":"ai","prompt":"mcp__demo__read"},
+                {"id":"b","type":"tool","name":"fs_read","args":{"path":"mcp__demo__read"}},
+                {"id":"c","type":"tool","name":"plugin__demo__read"},
+                {"id":"d","type":"tool","name":"mcp__bad__"},
+                {"id":"e","type":"tool","name":"mcp____read"}
+            ]
+        }))
+        .unwrap();
+        McpRegistry::new()
+            .connect_for_tools(step_tools(&workflow), || panic!("unexpected config read"))
+            .await;
+        workflow.steps.push(WorkflowStep::Tool {
+            id: "f".into(),
+            name: "mcp__demo__list__versions".into(),
+            args: serde_json::json!({}),
+        });
+        let mut reads = 0;
+        McpRegistry::new()
+            .connect_for_tools(step_tools(&workflow), || {
+                reads += 1;
+                Default::default()
+            })
+            .await;
+        assert_eq!(reads, 1);
+    }
 
     #[tokio::test]
     async fn definition_receipts_match_storage_and_preserve_exact_ids() {
