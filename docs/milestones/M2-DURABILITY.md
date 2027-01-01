@@ -431,3 +431,61 @@ boundaries. No real external effects or production profile are involved.
 Physical install, real sleep/wake, OS authorization, signed release,
 large-queue profiling and end-to-end migration on an actual user profile
 still require acceptance.
+
+### Repeated process exits with mixed work
+
+From `src-tauri` run:
+
+```sh
+cargo test --locked --lib ai::automation::dispatch::restart::mixed_restarts_preserve_identity_and_do_not_replay_effects -- --exact
+```
+
+Expect **one passing parent test**, not zero matches. It runs in the
+existing Linux, macOS and Windows test suites. Only the child helper is
+ignored; the parent launches that exact test with a fresh fixture ID and
+requires exit code 81. No app profile, network or desktop is used.
+
+Six 15-minute plans share one disposable database across five exits.
+Each child exits while holding the OS lock. At the same deadline it has
+recorded one mock effect without a receipt (a), admitted another job
+without performing its effect (b), and committed a known failure with a
+one-minute retry (c). Three normal attempts remain pending (d, e, f).
+
+| Gap from exit to recovery | a and b | c | d, e and f |
+| --- | --- | --- | --- |
+| 0 or 5 min | Old attempts become indeterminate; no call | Same retry ID at +1 min or immediately if overdue | Start original pending IDs |
+| 15, 45 or 720 min | Old attempts become indeterminate; run one **new** normal occurrence each | Cancel expired retry; run one new normal occurrence | Original pending IDs count as the catch-up |
+
+The new normal occurrence keeps the first missed deadline, not the
+restart time. After each handoff the parent drains the real dispatcher
+at five simulated 15-second ticks, from recovery through one minute later.
+Only d's retryable failure should produce a new retry. Neither e's
+non-replayable failure nor f's unknown outcome may produce one.
+The fixture checks all 49 journal rows and 31 post-restart mock calls
+across the five rounds, including IDs, original deadlines, attempt numbers,
+call times, terminal states, earlier history, next deadlines and unchanged
+editor revisions. These are process exits after commit, not power loss,
+actual sleep, elapsed uptime or proof of external delivery.
+
+### M2 acceptance checklist
+
+- **Automated:** Match the exact candidate commit to the Linux CI and
+  both Automation Durability jobs. Confirm the parent above ran, not
+  just that the command exited successfully. Include the storage,
+  dispatch, permission, transport and frontend suites; retain failures
+  and any skipped checks with their reasons.
+- **Migration rehearsal:** On an isolated copy with external effects
+  disabled, compare plan IDs, schedules, pending retries and history
+  before upgrade, after reopening twice and after offline restoration.
+  Follow [upgrade and rollback](#upgrade-and-rollback); never put a
+  restored scheduler online before reconciling prior effects.
+- **Device checks still required:** On a signed test build, use harmless
+  fixture workflows. Sleep through several deadlines and check one
+  catch-up, original labels and the next regular run. Check stop vs
+  cancel, revoked permissions, actual notification delivery and visible
+  journal states. Record build hash, OS, timezone and observed times.
+  Recheck sustained operation and queue growth on physical storage.
+- **Release is separate:** A skipped signing-dependent smoke check is
+  not a pass. Record Developer ID, notarization and Gatekeeper results
+  for the exact macOS artifact before release. This checklist does not
+  freeze M2 or replace the [M1 baseline](M1-FREEZE.md).
