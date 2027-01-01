@@ -209,6 +209,7 @@ pub fn build_record_with_context(
         status: execution.status,
         retry_blocked_by_prior_step: context.source == WorkflowRunSource::Automation
             && execution.status == WorkflowExecutionStatus::Failed
+            && !execution.failed_after_effect
             && !execution.can_retry(workflow),
         steps: execution
             .steps
@@ -317,6 +318,7 @@ mod tests {
         );
         WorkflowExecution {
             workflow_id: "daily".to_string(),
+            failed_after_effect: false,
             status,
             steps: vec![WorkflowStepExecution {
                 step_id: "read".to_string(),

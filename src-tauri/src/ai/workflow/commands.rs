@@ -339,6 +339,7 @@ mod tests {
         }))
         .unwrap();
         let mut outcome = WorkflowExecution {
+            failed_after_effect: false,
             workflow_id: workflow.id.clone(),
             status: Completed,
             steps: vec![],

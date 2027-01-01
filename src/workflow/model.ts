@@ -43,6 +43,7 @@ export interface WorkflowStepExecution {
 export interface WorkflowExecution {
   workflowId: string;
   status: WorkflowExecutionStatus;
+  failedAfterEffect?: boolean;
   steps: WorkflowStepExecution[];
   output?: unknown;
   error?: string;

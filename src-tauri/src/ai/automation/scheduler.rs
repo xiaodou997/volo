@@ -6,7 +6,7 @@
 //! - OS 进程锁保障唯一 scheduler，重启后 pending 恢复、running 标记 indeterminate；
 //! - 唤醒时领取一个原到期 occurrence，跳过中间 missed slots；
 //! - 扫描不等待长任务；最多 4 个异步执行槽从持久化队列领取任务，同一 Automation 不重叠；
-//! - 仅此前成功的步骤均为已知只读操作时才按策略重试明确失败，且不跨过下次正常调度；
+//! - 仅在先前步骤均为内置只读操作、失败步骤也未报告已提交操作时，才按策略重试明确失败；
 //! - 缺失 Workflow 不会阻断 scheduler，下一周期仍会继续尝试。
 
 use std::sync::Arc;
@@ -153,10 +153,10 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
                 "automation workflow run failed before execution completed: {}",
                 error
             );
-            if matches!(error, VoloError::OutcomeUnknown(_)) {
-                AttemptOutcome::Indeterminate
-            } else {
-                AttemptOutcome::Failed
+            match error {
+                VoloError::OutcomeUnknown(_) => AttemptOutcome::Indeterminate,
+                VoloError::FailedAfterEffect => AttemptOutcome::FailedNoReplay,
+                _ => AttemptOutcome::Failed,
             }
         }
     }
@@ -164,6 +164,8 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
 
 #[cfg(test)]
 mod mcp_smoke;
+#[cfg(test)]
+mod plugin_smoke;
 #[cfg(test)]
 mod stop_smoke;
 

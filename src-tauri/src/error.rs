@@ -34,6 +34,11 @@ pub enum VoloError {
     #[error("结果未知，请先核实，不要自动重试: {0}")]
     OutcomeUnknown(String),
 
+    /// The host acknowledged an effect, but the same plugin step later failed.
+    /// Do not persist a plugin-provided exception (it may contain the payload).
+    #[error("插件已提交部分操作，随后执行失败。为避免重复，本次不自动重试。")]
+    FailedAfterEffect,
+
     #[error("{0}")]
     Other(String),
 }
