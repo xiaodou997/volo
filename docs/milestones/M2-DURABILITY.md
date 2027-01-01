@@ -308,6 +308,35 @@ reader blocks a late admission's commit. Both the claim and the cadence
 advance must roll back. After cancellation the next attempt admits the
 other plan with its original timestamp and a newly evaluated deadline.
 
+### Built-in text previews
+
+The Agent and both workflow modes share `fs_read`. Resolving the requested
+path and reading the approved file run on Tokio's existing blocking pool.
+The normal permission decision still separates those operations. The
+background path requires an Always grant for the resolved resource.
+An unrepresentable path or a changed canonical target at the second
+check is rejected. The check is not an atomic filesystem snapshot.
+
+The reader keeps a 64 KiB buffer and at most 4,096 bytes of text plus
+the existing byte-count label. It still reads to EOF: a malformed UTF-8
+suffix or a later I/O error cannot be reported as a valid preview.
+The bound is on memory, not bytes read or time for a slow file. Active
+reads are not interrupted by a stop request. Headless plugin reads are
+separate and unchanged.
+
+On Linux, an isolated release build compared the old path on `6075145`
+with the new one, using a current-thread runtime, a fixed in-memory
+background grant and real temporary files. For 32 MiB of mixed text
+(`中A文🤔` repeated, padded to size), median process peak RSS fell from
+34,048 to 1,504 KiB. A 5 ms timer ran before the read finished in 0/60
+vs 60/60 calls (12 alternating process pairs, five calls each). Small
+cached reads cost more: for 4 KiB of ASCII the median of per-process
+medians rose from 3 to 93 µs (300 calls per process). These are not
+desktop latency or production permission-store measurements.
+
+Run `cargo test --locked --lib -- file_preview fs_read` in `src-tauri`
+for cutoff, partial character, late error, worker and resource checks.
+
 ### Recovery without restarting
 
 On an admitted worker's first terminal write failure after the above

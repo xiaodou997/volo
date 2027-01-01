@@ -15,8 +15,44 @@ use crate::error::{Result, VoloError};
 /// Agent 调工具时在权限引擎中的身份
 pub const AGENT_PRINCIPAL: &str = "agent:builtin";
 
-/// fs_read 返回内容的最大长度（字节），超出截断并标注
-const FS_READ_MAX_BYTES: usize = 4096;
+mod text_preview;
+
+// File lookup may itself wait for a volume. Keep it separate from the
+// authorized read: no blocking thread is held during interactive approval.
+async fn file_io(task: impl FnOnce() -> Result<String> + Send + 'static) -> Result<String> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| VoloError::Other(format!("文件读取任务未返回结果: {err}")))?
+}
+
+fn read_argument(args: &Value) -> Result<&str> {
+    args.get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| VoloError::Other("fs_read 缺少必填参数 path".to_string()))
+}
+
+fn resolve_read_path(path: &str) -> Result<String> {
+    let expanded = ToolRegistry::expand_tilde(path);
+    let resolved = crate::api::fs::canonicalize_existing_plugin_path(&expanded)?;
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| VoloError::PermissionDenied("fs_read 无法准确表示目标路径".into()))
+}
+
+async fn read_approved_text(path: String) -> Result<String> {
+    file_io(move || {
+        // Fail closed on a changed canonical path after the pool wait.
+        // This is a path check, not an atomic lock on a file identity.
+        if resolve_read_path(&path)? != path {
+            return Err(VoloError::PermissionDenied(
+                "fs_read 目标路径已变更，请重新确认".into(),
+            ));
+        }
+        Ok(text_preview::read(std::fs::File::open(path)?)?)
+    })
+    .await
+}
 
 /// 工具执行时的交互模式。
 ///
@@ -227,7 +263,7 @@ impl ToolRegistry {
             .ok_or_else(|| VoloError::NotFound(format!("tool: {}", name)))?;
 
         // 资源解析必须与实际 I/O 使用同一个路径，权限提示、预检和执行才能保持一致。
-        let resource_owned = Self::resource_for(name, args)?;
+        let resource_owned = Self::execution_resource(name, args).await?;
         let resource = resource_owned.as_deref();
 
         match mode {
@@ -249,10 +285,8 @@ impl ToolRegistry {
             }
             "fs_read" => {
                 let path = resource_owned
-                    .as_deref()
                     .ok_or_else(|| VoloError::Other("fs_read 缺少必填参数 path".to_string()))?;
-                let content = std::fs::read_to_string(path)?;
-                Ok(Value::String(Self::truncate(&content)))
+                read_approved_text(path).await.map(Value::String)
             }
             "notification_show" => {
                 let body = args.get("body").and_then(Value::as_str).ok_or_else(|| {
@@ -317,21 +351,21 @@ impl ToolRegistry {
         }
     }
 
+    pub(crate) async fn execution_resource(name: &str, args: &Value) -> Result<Option<String>> {
+        if name != "fs_read" {
+            return Self::resource_for(name, args);
+        }
+        let path = read_argument(args)?.to_owned();
+        file_io(move || resolve_read_path(&path)).await.map(Some)
+    }
+
     /// 计算工具调用用于权限裁决的资源。
     ///
     /// fs_read 会先展开 ~ 并 canonicalize，随后实际 I/O 也使用同一路径；
     /// 其他现有工具保持原资源语义。预检复用此函数可避免“检查一个路径、执行另一个路径”。
     pub(crate) fn resource_for(name: &str, args: &Value) -> Result<Option<String>> {
         match name {
-            "fs_read" => {
-                let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| VoloError::Other("fs_read 缺少必填参数 path".to_string()))?;
-                let expanded = Self::expand_tilde(path);
-                let resolved = crate::api::fs::canonicalize_existing_plugin_path(&expanded)?;
-                Ok(Some(resolved.to_string_lossy().into_owned()))
-            }
+            "fs_read" => resolve_read_path(read_argument(args)?).map(Some),
             "fs_write" => Ok(args
                 .get("path")
                 .and_then(Value::as_str)
@@ -360,22 +394,6 @@ impl ToolRegistry {
             },
             None => path.to_string(),
         }
-    }
-
-    /// 超过 FS_READ_MAX_BYTES 时在字符边界截断并附加标注
-    fn truncate(content: &str) -> String {
-        if content.len() <= FS_READ_MAX_BYTES {
-            return content.to_string();
-        }
-        let mut end = FS_READ_MAX_BYTES;
-        while !content.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}\n...（内容已截断，原文共 {} 字节）",
-            &content[..end],
-            content.len()
-        )
     }
 }
 
@@ -466,15 +484,52 @@ mod tests {
         assert_eq!(clipboard_write.parameters["required"], json!(["text"]));
     }
 
-    #[test]
-    fn test_truncate() {
-        let short = "hello";
-        assert_eq!(ToolRegistry::truncate(short), "hello");
+    #[tokio::test]
+    async fn fs_read_preview_uses_the_resolved_resource_and_exact_byte_count() {
+        let dir = std::env::temp_dir().join(format!("volo-preview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("input.txt");
+        std::fs::write(&path, "汉".repeat(3000)).unwrap();
+        let args = json!({ "path": path });
+        let resolved = ToolRegistry::execution_resource("fs_read", &args)
+            .await
+            .unwrap()
+            .unwrap();
+        let value = read_approved_text(resolved).await.unwrap();
+        assert_eq!(
+            value,
+            format!("{}\n...（内容已截断，原文共 9000 字节）", "汉".repeat(1365))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        // 超长在字符边界截断（含多字节字符）
-        let long = "汉".repeat(3000); // 9000 字节
-        let out = ToolRegistry::truncate(&long);
-        assert!(out.contains("内容已截断"));
-        assert!(out.len() < long.len());
+    #[tokio::test(flavor = "current_thread")]
+    async fn fs_read_work_runs_off_the_async_thread() {
+        let caller = std::thread::current().id();
+        file_io(move || {
+            assert_ne!(caller, std::thread::current().id());
+            Ok(String::new())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_read_rejects_a_changed_resource_after_approval() {
+        let dir = std::env::temp_dir().join(format!("volo-recheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("original");
+        let other = dir.join("other");
+        std::fs::write(&file, "one").unwrap();
+        std::fs::write(&other, "two").unwrap();
+        let approved = resolve_read_path(file.to_str().unwrap()).unwrap();
+        std::fs::rename(&file, dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(other, file).unwrap();
+        assert!(matches!(
+            read_approved_text(approved).await,
+            Err(VoloError::PermissionDenied(_))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
