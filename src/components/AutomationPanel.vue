@@ -14,6 +14,7 @@ import {
   type AutomationRecord,
   type PermissionPreflightStatus,
 } from '../automation/model';
+import { useAutomationPreflight } from '../automation/preflight';
 import AutomationJournal from './AutomationJournal.vue';
 import type { WorkflowOption } from '../workflow/model';
 
@@ -24,7 +25,7 @@ const props = defineProps<{
 
 const showJournal = ref(false);
 const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
-const overviewError = ref(false);
+const overviewError = ref('');
 const records = shallowRef<AutomationRecord[]>([]);
 const selectedAutomationId = ref('');
 const id = ref('');
@@ -39,9 +40,12 @@ const enabled = ref(true);
 const busy = ref(false);
 const status = ref('');
 const error = ref('');
-const preflight = shallowRef<AutomationPermissionPreflight | null>(null);
-const preflightBusy = ref(false);
-const preflightError = ref('');
+const { preflight, preflightBusy, preflightError, refreshPreflight } = useAutomationPreflight(
+  workflowId,
+  () => props.permissionRevision,
+  (workflowId) => invoke<AutomationPermissionPreflight>('automation_permission_preflight', { workflowId }),
+  errorText,
+);
 
 // ---- 通知权限引导（#49） ----
 // tauri-plugin-notification 桌面端权限 API 是 Granted stub；
@@ -101,9 +105,9 @@ const selectedRecord = computed(
   () => records.value.find((record) => record.id === selectedAutomationId.value) ?? null,
 );
 
-const workflowName = computed(() => {
-  const workflow = props.workflows.find((item) => item.id === workflowId.value);
-  return workflow?.name || workflowId.value || '未选择';
+const savedWorkflowName = computed(() => {
+  const savedId = selectedRecord.value?.workflowId;
+  return props.workflows.find((item) => item.id === savedId)?.name || savedId || '未选择';
 });
 
 function errorText(value: unknown): string {
@@ -133,6 +137,7 @@ function preflightStatusLabel(status: PermissionPreflightStatus): string {
 
 const preflightSummary = computed(() => {
   const value = preflight.value;
+  if (preflightError.value) return '检查失败';
   if (!value) return '尚未检查';
   if (value.blockerCount > 0) return `${value.blockerCount} 项阻断`;
   if (value.missingCount > 0) return `缺少 ${value.missingCount} 项 Always 授权`;
@@ -140,42 +145,12 @@ const preflightSummary = computed(() => {
   return '全部权限就绪';
 });
 
-async function refreshPreflight() {
-  if (!workflowId.value) {
-    preflight.value = null;
-    preflightError.value = '';
-    return;
-  }
-
-  preflightBusy.value = true;
-  preflightError.value = '';
-  try {
-    preflight.value = await invoke<AutomationPermissionPreflight>(
-      'automation_permission_preflight',
-      { workflowId: workflowId.value },
-    );
-  } catch (value) {
-    preflight.value = null;
-    preflightError.value = errorText(value);
-  } finally {
-    preflightBusy.value = false;
-  }
-}
-
-async function refreshAutomations(selectId?: string) {
+// A list read must never reload the draft, even if its saved record changed.
+async function refreshAutomations() {
   const items = await invoke<AutomationRecord[]>('automation_list');
-  overviewError.value = false;
+  overviewError.value = '';
   records.value = items;
-
-  if (selectId && items.some((item) => item.id === selectId)) {
-    selectedAutomationId.value = selectId;
-    loadSelectedAutomation();
-  } else if (
-    selectedAutomationId.value &&
-    !items.some((item) => item.id === selectedAutomationId.value)
-  ) {
-    selectedAutomationId.value = '';
-  }
+  if (!selectedRecord.value) selectedAutomationId.value = '';
 }
 
 function toggleJournal() {
@@ -186,12 +161,12 @@ function toggleJournal() {
 
 async function refreshOverview() {
   if (busy.value) return;
-  // Reload runtime state, not the editor: the user may have an unsaved draft.
   busy.value = true;
   try {
     await refreshAutomations();
-  } catch {
-    overviewError.value = true;
+  } catch (value) {
+    overviewError.value = errorText(value) || '读取调度状态失败';
+    status.value = '';
   } finally {
     busy.value = false;
   }
@@ -263,7 +238,11 @@ async function saveAutomation() {
     const previousId = selectedAutomationId.value;
     busy.value = true;
     const saved = await invoke<AutomationRecord>('automation_save', { automation });
-    await refreshAutomations(saved.id);
+    await refreshAutomations();
+    if (records.value.some((item) => item.id === saved.id)) {
+      selectedAutomationId.value = saved.id;
+      loadSelectedAutomation();
+    }
     status.value =
       previousId && previousId !== saved.id
         ? `已另存为 ${saved.id}`
@@ -297,19 +276,12 @@ async function deleteAutomation() {
 
 async function manualRefresh() {
   if (busy.value) return;
+  status.value = '';
   error.value = '';
-  try {
-    busy.value = true;
-    await Promise.all([
-      refreshAutomations(selectedAutomationId.value || undefined),
-      refreshPreflight(),
-    ]);
-    status.value = '已刷新调度状态与权限预检';
-  } catch (value) {
-    error.value = errorText(value);
-  } finally {
-    busy.value = false;
-  }
+  // The permission card reports its own result and may still be checking.
+  refreshPreflight();
+  await refreshOverview();
+  if (!overviewError.value) status.value = '已刷新调度状态';
 }
 
 watch(
@@ -321,15 +293,6 @@ watch(
   },
   { immediate: true },
 );
-
-watch(
-  () => [workflowId.value, props.permissionRevision] as const,
-  () => {
-    void refreshPreflight();
-  },
-  { immediate: true },
-);
-
 
 onMounted(() => {
   void refreshOverview();
@@ -552,6 +515,9 @@ onMounted(() => {
 
       <div v-if="status" class="status-message">{{ status }}</div>
       <div v-if="error" class="error-message">{{ error }}</div>
+      <div v-if="overviewError && showJournal" class="error-message" role="alert">
+        未能更新概览：{{ overviewError }}
+      </div>
       <div v-if="!workflows.length" class="error-message">
         请先保存至少一个 Workflow，再创建 Automation。
       </div>
@@ -570,7 +536,7 @@ onMounted(() => {
       <AutomationJournal v-if="showJournal" ref="journal" :selected-id="selectedRecord?.id" />
       <p v-else-if="busy" role="status">正在更新调度概览…</p>
       <p v-else-if="overviewError" role="alert">
-        未能更新概览，请重新读取调度状态。
+        未能更新概览：{{ overviewError }}
         <button class="ghost-btn" @click="refreshOverview">重新读取</button>
       </p>
       <div v-else class="overview-content">
@@ -585,7 +551,7 @@ onMounted(() => {
           <dl class="scheduler-meta">
             <div>
               <dt>Workflow</dt>
-              <dd>{{ workflowName }}</dd>
+              <dd>{{ savedWorkflowName }}</dd>
             </div>
             <div>
               <dt>Cadence</dt>

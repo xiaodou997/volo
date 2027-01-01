@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { effectScope, ref } from 'vue';
+import { useAutomationPreflight } from '../src/automation/preflight.ts';
 
 import {
   attemptLabel,
@@ -153,4 +155,87 @@ test('a stop request never hides the actual outcome of an admitted call', () => 
   assert.equal(label('completed'), '执行完成');
   assert.equal(label('failed'), '执行失败');
   assert.equal(label('indeterminate'), '结果待核实');
+});
+
+function permissionFixture() {
+  const scope = effectScope();
+  const workflow = ref('a');
+  const grants = ref(0);
+  const requests = [];
+  const state = scope.run(() => useAutomationPreflight(workflow, () => grants.value, (id) => {
+    const response = Promise.withResolvers();
+    requests.push({ id, ...response });
+    return response.promise;
+  }, String));
+  return { workflow, grants, requests, scope, ...state };
+}
+
+test('A → B → A: stale successes and failures cannot change the latest permission check', async () => {
+  const { workflow, requests, scope, preflight, preflightBusy, preflightError } = permissionFixture();
+  workflow.value = 'b';
+  workflow.value = 'a';
+  assert.deepEqual(requests.map(r => r.id), ['a', 'b', 'a']);
+
+  requests[1].reject('obsolete error');
+  await Promise.resolve();
+  assert.equal(preflightBusy.value, true);
+  assert.equal(preflightError.value, '');
+
+  requests[2].resolve({ workflowId: 'a', ready: false });
+  await Promise.resolve();
+  requests[0].resolve({ workflowId: 'a', ready: true });
+  await Promise.resolve();
+  assert.deepEqual(preflight.value, { workflowId: 'a', ready: false });
+  assert.equal(preflightBusy.value, false);
+  scope.stop();
+});
+
+test('a grant change invalidates a manual check, including its busy state and old detail', async () => {
+  const { grants, requests, scope, preflight, preflightBusy, preflightError, refreshPreflight } =
+    permissionFixture();
+  requests[0].resolve({ workflowId: 'a', ready: true });
+  await Promise.resolve();
+  assert.equal(preflight.value.ready, true);
+
+  refreshPreflight();
+  assert.equal(preflight.value, null);
+  grants.value++;
+  requests[1].resolve({ workflowId: 'a', ready: true });
+  await Promise.resolve();
+  assert.equal(preflightBusy.value, true);
+  assert.equal(preflight.value, null);
+
+  requests[2].reject('offline');
+  await Promise.resolve();
+  assert.equal(preflightError.value, 'offline');
+  assert.equal(preflightBusy.value, false);
+  refreshPreflight();
+  assert.equal(preflightError.value, '');
+  requests[3].resolve({ workflowId: 'a', ready: false });
+  await Promise.resolve();
+  assert.equal(preflight.value.ready, false);
+  scope.stop();
+});
+
+test('mismatched, deselected, and disposed workflow checks never publish readiness', async () => {
+  const { workflow, requests, scope, preflight, preflightBusy, preflightError, refreshPreflight } =
+    permissionFixture();
+  requests[0].resolve({ workflowId: 'other', ready: true });
+  await Promise.resolve();
+  assert.match(preflightError.value, /不符/);
+  assert.equal(preflight.value, null);
+
+  refreshPreflight();
+  workflow.value = '';
+  refreshPreflight();
+  assert.equal(requests.length, 2);
+  requests[1].reject('no longer selected');
+  await Promise.resolve();
+  assert.equal(preflightError.value, '');
+  assert.equal(preflightBusy.value, false);
+  workflow.value = 'b';
+  scope.stop();
+  requests[2].resolve({ workflowId: 'b', ready: true });
+  await Promise.resolve();
+  assert.equal(preflight.value, null);
 });

@@ -16,7 +16,10 @@ const workflowId = ref('');
 const capability = ref('clipboard.read');
 const resource = ref('');
 const grants = ref<PermissionGrant[]>([]);
-const busy = ref(false);
+const writing = ref(false);
+const reading = ref(false);
+const busy = computed(() => writing.value || reading.value);
+const listError = ref('');
 const status = ref('');
 const error = ref('');
 
@@ -48,7 +51,17 @@ function errorText(value: unknown): string {
 }
 
 async function refreshGrants() {
-  grants.value = await invoke<PermissionGrant[]>('permission_list_grants');
+  if (reading.value) return;
+  reading.value = true;
+  listError.value = '';
+  grants.value = [];
+  try {
+    grants.value = await invoke<PermissionGrant[]>('permission_list_grants');
+  } catch (value) {
+    listError.value = errorText(value) || '授权列表不可用';
+  } finally {
+    reading.value = false;
+  }
 }
 
 async function requestAlwaysGrant() {
@@ -57,39 +70,41 @@ async function requestAlwaysGrant() {
   status.value = '';
   error.value = '';
   try {
-    busy.value = true;
+    writing.value = true;
     await invoke('permission_request_workflow_always', {
       workflowId: workflowId.value,
       capability: capability.value.trim(),
       resource: resource.value.trim() || null,
     });
-    await refreshGrants();
+    // The grant is committed even if the separate list read fails.
     emit('grantsChanged');
     status.value = '已授予 Workflow 后台 Always 权限';
+    await refreshGrants();
   } catch (value) {
     error.value = errorText(value);
   } finally {
-    busy.value = false;
+    writing.value = false;
   }
 }
 
 async function revokeGrant(grant: PermissionGrant) {
   if (busy.value) return;
+  status.value = '';
+  error.value = '';
   try {
-    busy.value = true;
+    writing.value = true;
     await invoke('permission_revoke', {
       pluginId: grant.pluginId,
       capability: grant.capability,
       resource: grant.resource ?? null,
     });
-    await refreshGrants();
     emit('grantsChanged');
     status.value = '已撤销授权';
-    error.value = '';
+    await refreshGrants();
   } catch (value) {
     error.value = errorText(value);
   } finally {
-    busy.value = false;
+    writing.value = false;
   }
 }
 
@@ -103,11 +118,7 @@ watch(
   { immediate: true },
 );
 
-onMounted(() => {
-  void refreshGrants().catch((value) => {
-    error.value = errorText(value);
-  });
-});
+onMounted(refreshGrants);
 </script>
 
 <template>
@@ -173,6 +184,10 @@ onMounted(() => {
 
       <div v-if="status" class="status">{{ status }}</div>
       <div v-if="error" class="error">{{ error }}</div>
+      <div v-if="listError" class="error" role="alert">
+        未能读取授权列表：{{ listError }}
+        <button class="grant-btn" :disabled="busy" @click="refreshGrants">重新读取授权</button>
+      </div>
     </div>
   </details>
 </template>
