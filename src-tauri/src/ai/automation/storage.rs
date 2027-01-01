@@ -298,6 +298,48 @@ fn all_records(db: &Connection) -> Result<Vec<(AutomationRecord, String)>> {
     Ok(out)
 }
 
+// The existing generation identifies one definition, even across identical
+// delete/recreate cycles. It is not a clock, a permission, or persisted JSON.
+#[derive(Debug, Serialize)]
+pub struct EditorRecord {
+    #[serde(flatten)]
+    pub record: AutomationRecord,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EditTarget {
+    pub id: String,
+    pub workflow_id: String,
+    pub revision: String,
+}
+
+impl EditTarget {
+    fn matches(&self, record: &AutomationRecord, generation: &str) -> bool {
+        self.id == record.automation.id
+            && self.workflow_id == record.automation.workflow_id
+            && self.revision == generation
+    }
+}
+
+fn conflict() -> VoloError {
+    VoloError::Other(
+        "计划已变更、已删除或编号已被占用。请刷新并重新载入计划，或使用新编号。".into(),
+    )
+}
+
+#[cfg(test)]
+impl EditorRecord {
+    pub(super) fn target(&self) -> EditTarget {
+        EditTarget {
+            id: self.record.automation.id.clone(),
+            workflow_id: self.record.automation.workflow_id.clone(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+
 // Fixtures that intentionally seed/replace a definition have no editor draft.
 #[cfg(test)]
 pub(super) fn save_automation(
@@ -305,32 +347,28 @@ pub(super) fn save_automation(
     automation: WorkflowAutomation,
     now: DateTime<Utc>,
 ) -> Result<AutomationRecord> {
-    let current = read_record(&open_store(dir)?, &automation.id)?;
-    save_if_unchanged(
-        dir,
-        automation,
-        current.as_ref().map(|(r, _)| &r.automation),
-        now,
-    )
+    let current = read_record(&open_store(dir)?, &automation.id)?
+        .map(|(record, revision)| EditorRecord { record, revision }.target());
+    Ok(save_if_unchanged(dir, automation, current.as_ref(), now)?.record)
 }
 
 pub(super) fn save_if_unchanged(
     dir: &Path,
     automation: WorkflowAutomation,
-    expected: Option<&WorkflowAutomation>,
+    expected: Option<&EditTarget>,
     now: DateTime<Utc>,
-) -> Result<AutomationRecord> {
+) -> Result<EditorRecord> {
     validate_automation(&automation)?;
     automation_file_name(&automation.id)?;
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = read_record(&tx, &automation.id)?;
-    // Compare only the definition the editor loaded, not nextRunAt or live
-    // retries. A create/Save As expects a vacant ID, never an implicit overwrite.
-    if existing.as_ref().map(|(r, _)| &r.automation) != expected {
-        return Err(VoloError::Other(
-            "计划已变更、已删除或编号已被占用。请刷新并重新选择计划，或使用新编号。".into(),
-        ));
+    // Never turn a stale edit into a create. Runtime progress does not
+    // rotate the generation. Check the binding used by the disable path too.
+    match (existing.as_ref(), expected) {
+        (None, None) => {}
+        (Some((record, generation)), Some(target)) if target.matches(record, generation) => {}
+        _ => return Err(conflict()),
     }
     let same_definition = existing
         .as_ref()
@@ -390,7 +428,10 @@ pub(super) fn save_if_unchanged(
             .optional()?;
     }
     tx.commit()?;
-    Ok(record)
+    Ok(EditorRecord {
+        record,
+        revision: generation,
+    })
 }
 
 fn pending_retry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRetryState> {
@@ -403,7 +444,7 @@ fn pending_retry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRetrySta
     })
 }
 
-pub fn list_automations(dir: &Path) -> Result<Vec<AutomationRecord>> {
+pub(super) fn list_for_editor(dir: &Path) -> Result<Vec<EditorRecord>> {
     let mut db = open_store(dir)?;
     let tx = db.transaction()?;
     let mut records = all_records(&tx)?;
@@ -428,14 +469,36 @@ pub fn list_automations(dir: &Path) -> Result<Vec<AutomationRecord>> {
         }
     }
     tx.commit()?;
-    Ok(records.into_iter().map(|(r, _)| r).collect())
+    Ok(records
+        .into_iter()
+        .map(|(record, revision)| EditorRecord { record, revision })
+        .collect())
 }
 
-pub fn delete_automation(dir: &Path, id: &str) -> Result<()> {
+#[cfg(test)]
+pub(super) fn list_automations(dir: &Path) -> Result<Vec<AutomationRecord>> {
+    Ok(list_for_editor(dir)?
+        .into_iter()
+        .map(|row| row.record)
+        .collect())
+}
+
+#[cfg(test)]
+pub(super) fn delete_automation(dir: &Path, id: &str) -> Result<()> {
+    let (record, revision) = read_record(&open_store(dir)?, id)?.ok_or_else(conflict)?;
+    delete_if_unchanged(dir, &EditorRecord { record, revision }.target())
+}
+
+pub(super) fn delete_if_unchanged(dir: &Path, target: &EditTarget) -> Result<()> {
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute("DELETE FROM automations WHERE id=?1", [id])? == 0 {
-        return Err(VoloError::NotFound(format!("automation: {id}")));
+    let id = &target.id;
+    let (record, generation) = read_record(&tx, id)?.ok_or_else(conflict)?;
+    if !target.matches(&record, &generation) {
+        return Err(conflict());
+    }
+    if tx.execute("DELETE FROM automations WHERE id=?1", [id])? != 1 {
+        return Err(conflict());
     }
     tx.execute(
         "UPDATE attempts SET status='cancelled' WHERE automation_id=?1 AND status='pending'",
@@ -1372,9 +1435,11 @@ mod tests {
         let dir = test_dir();
         let original = automation("job", 15, true);
         let disabled = automation("job", 15, false);
-        save_if_unchanged(&dir, original.clone(), None, at(12, 0)).unwrap();
+        let target = save_if_unchanged(&dir, original, None, at(12, 0))
+            .unwrap()
+            .target();
         delete_automation(&dir, "job").unwrap();
-        let pause = || save_if_unchanged(&dir, disabled.clone(), Some(&original), at(12, 16));
+        let pause = || save_if_unchanged(&dir, disabled.clone(), Some(&target), at(12, 16));
         assert!(pause().is_err());
         assert!(list_automations(&dir).unwrap().is_empty());
 
@@ -1400,7 +1465,10 @@ mod tests {
             }
             let mut disabled = original.clone();
             disabled.enabled = false;
-            let saved = save_if_unchanged(&dir, disabled, Some(&original), at(12, 16)).unwrap();
+            let target = list_for_editor(&dir).unwrap()[0].target();
+            let saved = save_if_unchanged(&dir, disabled, Some(&target), at(12, 16))
+                .unwrap()
+                .record;
             assert_eq!(
                 (saved.next_run_at.as_ref(), saved.retry_state.as_ref()),
                 (None, None)
@@ -1419,6 +1487,61 @@ mod tests {
             assert_eq!(list_automations(&dir).unwrap(), vec![saved]);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn identical_recreation_rejects_both_old_writes_and_preserves_pending_work() {
+        let dir = test_dir();
+        let plan = retry_automation("job", 15, 2, 1);
+        let first = save_if_unchanged(&dir, plan.clone(), None, at(12, 0)).unwrap();
+        let old = first.target();
+        delete_if_unchanged(&dir, &old).unwrap();
+        let retry = stage_retry(&dir);
+        let replacement = list_for_editor(&dir).unwrap().remove(0);
+        assert_eq!(replacement.record.automation, plan);
+        assert_ne!(replacement.revision, old.revision);
+        let mut paused = plan;
+        paused.enabled = false;
+        assert!(save_if_unchanged(&dir, paused, Some(&old), at(12, 16)).is_err());
+        assert!(delete_if_unchanged(&dir, &old).is_err());
+        assert_eq!(
+            list_for_editor(&dir).unwrap()[0].target(),
+            replacement.target()
+        );
+        assert_eq!(attempt_status(&dir, &retry), "pending");
+        delete_if_unchanged(&dir, &replacement.target()).unwrap();
+        assert_eq!(attempt_status(&dir, &retry), "cancelled");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editor_revision_survives_clock_and_retry_changes_without_entering_record_json() {
+        let dir = test_dir();
+        let plan = retry_automation("job", 15, 2, 1);
+        let saved = save_if_unchanged(&dir, plan.clone(), None, at(12, 0)).unwrap();
+        let target = saved.target();
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert_eq!(wire["revision"], target.revision);
+        assert_eq!(wire["workflowId"], plan.workflow_id);
+        assert_eq!(serde_json::from_value::<EditTarget>(wire).unwrap(), target);
+        let first = claim_due_automations(&dir, at(12, 15)).unwrap().remove(0);
+        fail_attempt(&dir, &first, at(12, 15)).unwrap();
+        let projected = list_for_editor(&dir).unwrap().remove(0);
+        assert_ne!(saved.record.next_run_at, projected.record.next_run_at);
+        assert!(projected.record.retry_state.is_some());
+        assert_eq!(projected.target(), target);
+        let same = save_if_unchanged(&dir, plan, Some(&target), at(12, 16)).unwrap();
+        assert_eq!(same.target(), target);
+        let raw: String = open_store(&dir)
+            .unwrap()
+            .query_row("SELECT record FROM automations WHERE id='job'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!raw.contains("revision") && !raw.contains("retryState"));
+        delete_if_unchanged(&dir, &target).unwrap();
+        assert!(list_for_editor(&dir).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn attempt_status(dir: &Path, claim: &DueAutomation) -> String {

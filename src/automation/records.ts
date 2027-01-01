@@ -1,10 +1,10 @@
 import { computed, ref, shallowRef } from 'vue';
-import type { AutomationRecord, WorkflowAutomation } from './model';
+import type { AutomationRecord, AutomationTarget, WorkflowAutomation } from './model';
 
 interface AutomationStore {
   list(): Promise<AutomationRecord[]>;
-  save(automation: WorkflowAutomation, expected: WorkflowAutomation | null): Promise<AutomationRecord>;
-  remove(id: string): Promise<void>;
+  save(automation: WorkflowAutomation, expected: AutomationTarget | null): Promise<AutomationRecord>;
+  remove(expected: AutomationTarget): Promise<AutomationTarget>;
 }
 
 export function canSaveAutomation(
@@ -16,8 +16,13 @@ export function canSaveAutomation(
     original.id === draft.id && original.workflowId === draft.workflowId);
 }
 
-function definition({ id, workflowId, enabled, trigger, retryPolicy }: AutomationRecord): WorkflowAutomation {
-  return { id, workflowId, enabled, trigger, ...(retryPolicy ? { retryPolicy } : {}) };
+function target({ id, workflowId, revision }: AutomationRecord): AutomationTarget {
+  if (typeof revision !== 'string' || !revision) throw new Error('缺少计划版本，请刷新并重新载入。');
+  return { id, workflowId, revision };
+}
+
+function sameTarget(a: AutomationTarget, b: AutomationTarget) {
+  return a.id === b.id && a.workflowId === b.workflowId && a.revision === b.revision;
 }
 
 function matchesDraft(saved: AutomationRecord, draft: WorkflowAutomation) {
@@ -43,10 +48,12 @@ export function useAutomationRecords(
   );
   // Refreshing the overview must never rebase an open draft on another
   // editor's changes. Only explicit loads and acknowledged saves do that.
-  const original = shallowRef<WorkflowAutomation | null>(null);
+  const original = shallowRef<AutomationRecord | null>(null);
   function beginDraft(record: AutomationRecord | null) {
-    original.value = record && definition(record);
+    original.value = record;
   }
+  const draftConflict = computed(() => !!original.value &&
+    (!selectedRecord.value || !sameTarget(original.value, selectedRecord.value)));
   const overviewError = ref('');
   const status = ref('');
   const busy = ref(false);
@@ -79,9 +86,9 @@ export function useAutomationRecords(
     status.value = '';
     try {
       const previousId = selectedAutomationId.value;
-      const expected = original.value?.id === automation.id ? original.value : null;
+      const expected = original.value?.id === automation.id ? target(original.value) : null;
       const saved = await store.save(automation, expected);
-      if (!saved || !matchesDraft(saved, automation)) {
+      if (!saved || !matchesDraft(saved, automation) || typeof saved.revision !== 'string' || !saved.revision) {
         throw new Error('保存回执不匹配，请刷新并核对计划。');
       }
       beginDraft(saved);
@@ -97,12 +104,17 @@ export function useAutomationRecords(
   }
 
   async function deleteRecord(resetDraft: () => void) {
-    const record = selectedRecord.value;
+    const record = original.value;
     if (busy.value || !record) return;
     busy.value = true;
     status.value = '';
     try {
-      await store.remove(record.id);
+      if (draftConflict.value) throw new Error('计划已变更，请重新载入后再删除。');
+      const expected = target(record);
+      const removed = await store.remove(expected);
+      if (!removed || !sameTarget(expected, removed)) {
+        throw new Error('删除回执不匹配，请刷新并核对计划。');
+      }
       records.value = records.value.filter((item) => item.id !== record.id);
       selectedAutomationId.value = '';
       beginDraft(null);
@@ -116,6 +128,6 @@ export function useAutomationRecords(
 
   return {
     records, selectedAutomationId, selectedRecord, overviewError, status, busy,
-    original, beginDraft, refreshOverview, saveRecord, deleteRecord,
+    original, draftConflict, beginDraft, refreshOverview, saveRecord, deleteRecord,
   };
 }
