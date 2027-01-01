@@ -113,6 +113,14 @@ pub async fn automation_request_stop(
     blocking(move || storage::request_stop(&dir, &automation_id, &attempt_id)).await
 }
 
+// 仅判空，不改写编号。预检、审批和调度必须指向完全相同的已保存定义。
+fn permission_workflow_id(id: &str) -> Result<&str> {
+    if id.trim().is_empty() {
+        return Err(VoloError::Other("workflow_id cannot be empty".to_string()));
+    }
+    Ok(id)
+}
+
 /// 为已保存 Workflow 主动发起一次标准后台权限审批。
 ///
 /// 不直接写授权表：Medium / High / Critical 仍走现有 permission-request UI。
@@ -124,10 +132,7 @@ pub async fn permission_request_workflow_always(
     capability: String,
     resource: Option<String>,
 ) -> Result<()> {
-    let workflow_id = workflow_id.trim();
-    if workflow_id.is_empty() {
-        return Err(VoloError::Other("workflow_id cannot be empty".to_string()));
-    }
+    let workflow_id = permission_workflow_id(&workflow_id)?;
 
     // 只允许给真实、当前可加载的已保存 Workflow 预授权，避免产生孤儿 principal grant。
     crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
@@ -165,6 +170,14 @@ pub async fn permission_request_workflow_always(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_permission_lookup_preserves_the_saved_id() {
+        assert!(permission_workflow_id(" \t").is_err());
+        for id in ["daily", " daily", "daily ", "　日报　"] {
+            assert_eq!(permission_workflow_id(id).unwrap(), id);
+        }
+    }
 
     #[test]
     fn background_fs_read_requires_a_resource_and_canonicalizes_it() {
@@ -259,10 +272,7 @@ pub fn automation_permission_preflight(
     app: AppHandle,
     workflow_id: String,
 ) -> Result<preflight::AutomationPermissionPreflight> {
-    let workflow_id = workflow_id.trim();
-    if workflow_id.is_empty() {
-        return Err(VoloError::Other("workflow_id cannot be empty".to_string()));
-    }
+    let workflow_id = permission_workflow_id(&workflow_id)?;
     let workflow = crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
     preflight::analyze(&app, &workflow)
 }
