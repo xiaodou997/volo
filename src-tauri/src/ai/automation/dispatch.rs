@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
 
 use super::storage::{
-    admit_next, finish_attempt, reconcile_abandoned, scan_due, AttemptOutcome, AutomationRecord,
-    DueAutomation, StopGate,
+    admit_next, finish_attempt, reconcile_abandoned, scan_due, AttemptOutcome, DueAutomation,
+    StopGate,
 };
 use crate::error::{Result, VoloError};
 
@@ -117,7 +117,9 @@ where
         let lost = Arc::clone(&abandoned);
         // Arm only after admission commits, in the blocking task itself:
         // even dropping its reply must leave the committed ID recoverable.
-        let Some((claim, gate, mut receipt)) = blocking(move || {
+        // Retry the entire admission with a fresh clock and queue snapshot.
+        // Cancellation, edits or retry expiry may have won during backoff.
+        let Some((claim, gate, mut receipt)) = worker_transaction(move || {
             Ok(admit_next(&path, now)?.map(|(claim, gate)| {
                 let receipt = Receipt {
                     id: Some(claim.occurrence_id.clone()),
@@ -130,11 +132,12 @@ where
         else {
             return Ok(());
         };
+        // Never put the workflow inside either database retry boundary.
         let outcome = execute(claim.clone(), gate).await;
         let finished = clock();
         let path = dir.clone();
         let result =
-            commit_outcome(move || finish_attempt(&path, &claim, outcome, finished)).await?;
+            worker_transaction(move || finish_attempt(&path, &claim, outcome, finished)).await?;
         receipt.id = None;
         if let Some(record) = result {
             if let Some(retry) = record.retry_state {
@@ -145,12 +148,12 @@ where
     }
 }
 
-// Only retry the terminal SQLite transaction, never the workflow. The claim,
-// outcome and finish time stay fixed, including the anchor for retry backoff.
-// The slot stays occupied while committing, bounding outstanding writes too.
-async fn commit_outcome(
-    write: impl Fn() -> Result<Option<AutomationRecord>> + Clone + Send + 'static,
-) -> Result<Option<AutomationRecord>> {
+// Both admission and completion contend for SQLite's single writer.
+// Keep the slot occupied while backing off, but release the connection
+// and blocking thread. A lost task reply is not a SQLite lock error.
+async fn worker_transaction<T: Send + 'static>(
+    write: impl FnOnce() -> Result<T> + Clone + Send + 'static,
+) -> Result<T> {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let mut delays = [250, 1000].into_iter();
     loop {
@@ -369,6 +372,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_admission_rolls_back_and_reselects_after_cancellation() {
+        use crate::ai::automation::storage::cancel_pending;
+
+        let dir = std::env::temp_dir().join(format!("volo-admit-{}", uuid::Uuid::new_v4()));
+        save(&dir, "a", 15);
+        save(&dir, "b", 15);
+        assert_eq!(scan_due(&dir, at(15), 4).unwrap(), 2);
+        let tries = Arc::new(AtomicU32::new(0));
+        let operation = {
+            let path = dir.clone();
+            let count = Arc::clone(&tries);
+            move || {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // A real reader permits BEGIN IMMEDIATE and the update,
+                    // but prevents COMMIT until the SQLite busy timeout.
+                    let reader = rusqlite::Connection::open(path.join("automations.sqlite3"))?;
+                    reader.execute_batch("BEGIN; SELECT id FROM attempts;")?;
+                    let result = admit_next(&path, || at(31));
+                    assert!(matches!(&result, Err(VoloError::Database(e))
+                        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+                    return result;
+                }
+                // The first row must still be pending and cancellable.
+                let db = rusqlite::Connection::open(path.join("automations.sqlite3"))?;
+                let id: String = db.query_row(
+                    "SELECT id FROM attempts WHERE automation_id='a'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(cancel_pending(&path, "a", &id)?);
+                admit_next(&path, || at(46))
+            }
+        };
+        let (claim, gate) = worker_transaction(operation).await.unwrap().unwrap();
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert_eq!(claim.automation.id, "b");
+        assert_eq!(claim.scheduled_for, at(15));
+        drop(gate);
+        finish_attempt(&dir, &claim, AttemptOutcome::Completed, at(46)).unwrap();
+        let records = list_automations(&dir).unwrap();
+        assert_eq!(records[0].parsed_next_run().unwrap(), Some(at(30)));
+        assert_eq!(records[1].parsed_next_run().unwrap(), Some(at(60)));
+        assert!(start_next(&dir, || at(46)).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_contention_returns_after_two_retries() {
+        let tries = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&tries);
+        let result: Result<()> = worker_transaction(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )
+            .into())
+        })
+        .await;
+        assert!(matches!(result, Err(VoloError::Database(e))
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn transient_contention_retries_only_the_commit_and_rejects_replay() {
         let dir = std::env::temp_dir().join(format!("volo-commit-{}", uuid::Uuid::new_v4()));
         save(&dir, "job", 15);
@@ -393,10 +461,10 @@ mod tests {
                 finish_attempt(&dir, &claim, AttemptOutcome::Completed, at(15))
             }
         };
-        assert!(commit_outcome(write.clone()).await.unwrap().is_none());
+        assert!(worker_transaction(write.clone()).await.unwrap().is_none());
         assert_eq!(writes.load(Ordering::SeqCst), 2);
         // Already finished is not contention. Do not retry this error.
-        assert!(commit_outcome(write).await.is_err());
+        assert!(worker_transaction(write).await.is_err());
         assert_eq!(writes.load(Ordering::SeqCst), 3);
         assert!(start_next(&dir, || at(16)).unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();

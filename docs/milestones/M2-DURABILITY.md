@@ -255,10 +255,30 @@ at 12:15 and 12:30, never 12:16.
 - Scheduler database calls use Tokio's existing blocking pool, not dedicated
   per-job threads. SQLite contention and slow storage can still delay a scan;
   this is not a real-time deadline or a memory/CPU performance guarantee.
-- If the terminal transaction hits SQLITE_BUSY or SQLITE_LOCKED, retry only
-  that write after 250 ms and 1 s, preserving the original finish timestamp.
-  Each write is still subject to the SQLite busy timeout. The worker keeps
-  its slot while retrying. A rejected transition is not retried.
+- On SQLITE_BUSY or SQLITE_LOCKED, retry the affected worker transaction
+  after 250 ms and 1 s, at most twice. Each attempt is subject to SQLite's
+  busy timeout. Backoff keeps the worker slot but releases the database
+  connection used for the write and the blocking thread.
+  - Before execution, reselect from the current queue and recheck the
+    clock. A cancellation, edit or expired retry can change the winner.
+  - After execution, retry only the terminal write, keeping the original
+    claim, outcome and finish timestamp. Never rerun the workflow.
+  - A rejected state transition or a lost worker reply is not a lock
+    error. Persistent contention still surfaces an error; pending work
+    stays on disk, and lost running attempts use the recovery path below.
+
+On `aefbfa4`, a Windows restart test reported SQLITE_BUSY when joining a
+worker. The log did not identify the exact SQL statement. In an isolated
+Linux reproduction, holding the first admission's write lock for 3.34 s
+caused competing admissions to exceed their 3 s wait. The same restart
+test failed twice before this change and passed five times afterwards,
+with the original 49 journal rows and 31 post-restart calls checked.
+This is one reproduced cause, not a diagnosis of the Windows host.
+
+Run `cargo test --locked --lib busy_admission` from `src-tauri`. A real
+reader blocks a late admission's commit. Both the claim and the cadence
+advance must roll back. After cancellation the next attempt admits the
+other plan with its original timestamp and a newly evaluated deadline.
 
 ### Recovery without restarting
 
