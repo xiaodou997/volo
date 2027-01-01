@@ -39,7 +39,8 @@ are controlled regression fixtures, not reported production incidents.
   not automatically retryable. This avoids replay of an unacknowledged
   external effect. It does not provide exactly-once notifications, AI
   charges, or tool side effects. A known failure is eligible for automatic
-  retry only if replaying the completed steps is safe (below).
+  retry only if the completed prefix is safe to repeat and the failing
+  step has not reported an effect (below).
 - The existing wake policy remains one catch-up occurrence, skipping
   intervening slots (12:15 due, 12:47 scan, label 12:15, next 13:00).
   At the next regular deadline, an unstarted retry expires, whether still
@@ -180,7 +181,7 @@ These are request counts, not evidence of provider billing.
 A retry runs the workflow from step one, not from the failed step. The
 scheduler checks the result against the exact definition it ran. A failed
 first step or a failure preceded only by `fs_read`, `clipboard_read` or
-`skill_load` remains eligible for the configured retry policy. Earlier
+`skill_load` may be eligible for the configured retry policy. Earlier
 successful AI calls, notifications, writes, launches, plugin calls, MCP
 calls and unrecognized tools block replay. A tool name ending in
 `fs_read` does not make a plugin or remote tool a builtin.
@@ -198,6 +199,27 @@ counter used to run at 12:15, 12:16 and 12:30. It now runs at 12:15 and
 12:30 only. Without the counter, the rejection still triggers the 12:16
 retry. This does not roll back a partial run or guarantee that a failing
 tool had no effects of its own. Check prior effects before retrying by hand.
+
+### Failures inside a headless plugin step
+
+A plugin can submit a notification and then throw **in the same step**.
+The Rust host tracks acknowledgements for the whole QuickJS invocation,
+including initialization. A successful notification submission, clipboard
+write or database mutation (including storage aliases) followed by a script,
+promise or result-encoding failure is **failed**, with no automatic retry.
+History explains this without attributing it to an earlier step or saving
+the plugin exception. This is not a rollback or proof of notification delivery.
+
+A read or an explicit rejection before any write leaves retry eligibility
+unchanged. A lost acknowledgement overrides even a successful JS return:
+the outcome is **indeterminate** and later host calls are blocked. The
+next normal occurrence is independent. The guard does not deduplicate
+deliberate repeated writes within a script or a manual rerun.
+
+Run `cargo test --locked --lib ai::automation::scheduler::plugin_smoke`
+from `src-tauri`. The fixture uses QuickJS, SQLite and a simulated host.
+With a 15-minute interval and a one-minute retry it expects submissions
+at 12:15 and 12:30, never 12:16.
 
 ## Dispatch and capacity
 

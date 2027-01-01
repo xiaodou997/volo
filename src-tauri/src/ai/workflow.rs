@@ -150,6 +150,10 @@ pub struct WorkflowStepExecution {
 pub struct WorkflowExecution {
     pub workflow_id: String,
     pub status: WorkflowExecutionStatus,
+    /// An acknowledged operation inside the failed step, not a prior step.
+    /// Keep the retry decision intact across a round trip, independent of text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) failed_after_effect: bool,
     pub steps: Vec<WorkflowStepExecution>,
     /// 仅完整成功时暴露最后一步输出；失败时为 None，避免把部分结果误认为最终结果。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +169,7 @@ impl WorkflowExecution {
     /// actually ran, never a reloaded (possibly edited) workflow.
     pub(crate) fn can_retry(&self, workflow: &Workflow) -> bool {
         self.status == WorkflowExecutionStatus::Failed
+            && !self.failed_after_effect
             && self.workflow_id == workflow.id
             && self.steps.iter().enumerate().all(|(index, result)| {
                 result.status != WorkflowStepStatus::Completed
@@ -263,6 +268,7 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
             return Ok(WorkflowExecution {
                 workflow_id: workflow.id.clone(),
                 status,
+                failed_after_effect: false,
                 steps,
                 output: None,
                 error,
@@ -280,6 +286,7 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
             }
             Err(error) => {
                 let indeterminate = matches!(&error, VoloError::OutcomeUnknown(_));
+                let failed_after_effect = matches!(&error, VoloError::FailedAfterEffect);
                 let error = error.to_string();
                 steps.push(WorkflowStepExecution {
                     step_id: step.id().to_string(),
@@ -293,6 +300,7 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
                 });
                 return Ok(WorkflowExecution {
                     workflow_id: workflow.id.clone(),
+                    failed_after_effect,
                     status: if indeterminate {
                         WorkflowExecutionStatus::Indeterminate
                     } else {
@@ -309,6 +317,7 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
     Ok(WorkflowExecution {
         workflow_id: workflow.id.clone(),
         status: WorkflowExecutionStatus::Completed,
+        failed_after_effect: false,
         steps,
         output: context.previous_output().cloned(),
         error: None,

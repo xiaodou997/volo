@@ -425,11 +425,8 @@ impl HeadlessPluginHost {
                 let id = Self::string_arg(&args, "id", method)?.to_string();
                 let data = args.get("data").cloned().unwrap_or(Value::Null);
                 let db = self.app.state::<Database>();
-                Ok(serde_json::to_value(db.put_for(
-                    &self.plugin_id,
-                    id,
-                    data,
-                )?)?)
+                let doc = db.put_for(&self.plugin_id, id, data)?;
+                serde_json::to_value(doc).map_err(|_| VoloError::FailedAfterEffect)
             }
             "db.get" => {
                 self.authorize("db.read")?;
@@ -463,36 +460,67 @@ impl HeadlessHost for HeadlessPluginHost {
     }
 }
 
-// Keep typed host results in Rust until the JS boundary. After a side
-// effect becomes indeterminate, remember it for this invocation and block
-// further host calls, even if JS catches the rejection or returns success.
+// One receipt per invocation, including top-level JS during initialization.
+// A plugin can catch rejections and replace the JS envelope, not this receipt.
+enum HostEffect {
+    None,
+    InFlight,
+    Confirmed,
+    Unknown(String),
+}
+
+impl HostEffect {
+    fn unresolved(&self) -> Option<VoloError> {
+        match self {
+            Self::Unknown(message) => Some(VoloError::OutcomeUnknown(message.clone())),
+            Self::InFlight => Some(VoloError::OutcomeUnknown("插件宿主操作未确认".into())),
+            Self::None | Self::Confirmed => None,
+        }
+    }
+}
+
 fn invoke_host(
     host: Option<&dyn HeadlessHost>,
-    indeterminate: &RefCell<Option<String>>,
+    effect: &RefCell<HostEffect>,
     method: &str,
     args_json: &str,
-) -> String {
-    let result = if let Some(message) = indeterminate.borrow().as_ref() {
-        Err(VoloError::OutcomeUnknown(message.clone()))
-    } else {
-        serde_json::from_str::<Value>(args_json)
-            .map_err(VoloError::from)
-            .and_then(|args| {
-                host.ok_or_else(|| {
-                    VoloError::Other(format!(
-                        "headless plugin host API is unavailable in pure runtime: {method}"
-                    ))
-                })?
-                .call(method, args)
-            })
-    };
-    if let Err(VoloError::OutcomeUnknown(message)) = &result {
-        *indeterminate.borrow_mut() = Some(message.clone());
+) -> Result<Value> {
+    if let Some(error) = effect.borrow().unresolved() {
+        return Err(error);
     }
-    match result {
-        Ok(data) => json!({ "ok": true, "data": data }).to_string(),
-        Err(error) => json!({ "ok": false, "error": error.to_string() }).to_string(),
+    let args = serde_json::from_str(args_json)?;
+    let host = host.ok_or_else(|| {
+        VoloError::Other(format!(
+            "headless plugin host API is unavailable in pure runtime: {method}"
+        ))
+    })?;
+    // Treat new APIs as effectful until explicitly reviewed. Set the guard
+    // before dispatch: a host unwind can surface as a catchable JS error.
+    let read_only = matches!(
+        method,
+        "db.get"
+            | "db.all"
+            | "clipboard.readText"
+            | "screen.capture"
+            | "fs.read"
+            | "fs.readBinary"
+            | "fs.exists"
+            | "fs.list"
+    );
+    let previous = (!read_only).then(|| effect.replace(HostEffect::InFlight));
+    let result = host.call(method, args);
+    match (&result, previous) {
+        (Err(VoloError::OutcomeUnknown(message)), _) => {
+            *effect.borrow_mut() = HostEffect::Unknown(message.clone());
+        }
+        (Ok(_), Some(_)) | (Err(VoloError::FailedAfterEffect), _) => {
+            *effect.borrow_mut() = HostEffect::Confirmed;
+        }
+        // An ordinary rejection must not erase an earlier acknowledgement.
+        (Err(_), Some(previous)) => *effect.borrow_mut() = previous,
+        _ => {}
     }
+    result
 }
 
 fn js_error(context: &str, error: impl std::fmt::Display) -> VoloError {
@@ -517,31 +545,41 @@ fn execute_source_sync(
         .map_err(|error| js_error("create headless QuickJS context", error))?;
     let input_json = serde_json::to_string(&args)?;
 
-    let indeterminate = Rc::new(RefCell::new(None));
-    let host_indeterminate = Rc::clone(&indeterminate);
-    let envelope_result = context.with(|ctx| -> rquickjs::Result<String> {
-        let uuid_fn = Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())?
-            .with_name("randomUUID")?;
-        ctx.globals().set("__voloRandomUuid", uuid_fn)?;
+    let effect = Rc::new(RefCell::new(HostEffect::None));
+    let host_effect = Rc::clone(&effect);
+    let envelope_result =
+        context.with(|ctx| -> rquickjs::Result<String> {
+            let uuid_fn = Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())?
+                .with_name("randomUUID")?;
+            ctx.globals().set("__voloRandomUuid", uuid_fn)?;
 
-        let host_fn = Function::new(ctx.clone(), move |method: String, args_json: String| {
-            invoke_host(host.as_deref(), &host_indeterminate, &method, &args_json)
-        })?
-        .with_name("hostCall")?;
-        ctx.globals().set("__voloHostCall", host_fn)?;
+            let host_fn = Function::new(ctx.clone(), move |method: String, args_json: String| {
+                match invoke_host(host.as_deref(), &host_effect, &method, &args_json) {
+                    Ok(data) => json!({ "ok": true, "data": data }).to_string(),
+                    Err(error) => json!({ "ok": false, "error": error.to_string() }).to_string(),
+                }
+            })?
+            .with_name("hostCall")?;
+            ctx.globals().set("__voloHostCall", host_fn)?;
 
-        ctx.eval::<(), _>(HEADLESS_SHIM)?;
-        ctx.eval::<(), _>(source)?;
+            ctx.eval::<(), _>(HEADLESS_SHIM)?;
+            ctx.eval::<(), _>(source)?;
 
-        let invoke: Function = ctx.globals().get("__voloInvoke")?;
-        let promise: Promise = invoke.call((input_json,))?;
-        promise.finish::<String>()
-    });
-    // This latch is independent of the JS result (including caught failures,
-    // a malformed response or a rejected promise).
-    if let Some(message) = indeterminate.borrow_mut().take() {
-        return Err(VoloError::OutcomeUnknown(message));
+            let invoke: Function = ctx.globals().get("__voloInvoke")?;
+            let promise: Promise = invoke.call((input_json,))?;
+            promise.finish::<String>()
+        });
+    let receipt = effect.borrow();
+    if let Some(error) = receipt.unresolved() {
+        return Err(error);
     }
+    match decode_envelope(envelope_result) {
+        Err(_) if matches!(*receipt, HostEffect::Confirmed) => Err(VoloError::FailedAfterEffect),
+        result => result,
+    }
+}
+
+fn decode_envelope(envelope_result: rquickjs::Result<String>) -> Result<Value> {
     let envelope_json =
         envelope_result.map_err(|error| js_error("execute headless plugin tool", error))?;
     let envelope: Value = serde_json::from_str(&envelope_json)?;
@@ -565,9 +603,16 @@ async fn execute_source_with_timeout(
     host: Option<Arc<dyn HeadlessHost>>,
 ) -> Result<Value> {
     let source = source.to_string();
+    let has_host = host.is_some();
     tokio::task::spawn_blocking(move || execute_source_sync(source, args, timeout, host))
         .await
-        .map_err(|error| VoloError::Other(format!("headless plugin worker failed: {}", error)))?
+        .map_err(|error| {
+            if has_host {
+                VoloError::OutcomeUnknown("插件执行中断，未能核实宿主操作".into())
+            } else {
+                VoloError::Other(format!("headless plugin worker failed: {}", error))
+            }
+        })?
 }
 
 pub async fn execute_source(source: &str, args: Value) -> Result<Value> {
@@ -623,6 +668,25 @@ pub async fn execute_plugin_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_host_write_blocks_later_dispatch() {
+        struct Interrupted;
+        impl HeadlessHost for Interrupted {
+            fn call(&self, _: &str, _: Value) -> Result<Value> {
+                panic!("lost after dispatch")
+            }
+        }
+        let effect = RefCell::new(HostEffect::None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            invoke_host(Some(&Interrupted), &effect, "db.put", "{}")
+        }));
+        assert!(result.is_err());
+        assert!(matches!(
+            invoke_host(Some(&Interrupted), &effect, "db.get", "{}"),
+            Err(VoloError::OutcomeUnknown(_))
+        ));
+    }
 
     #[tokio::test]
     async fn pure_tool_executes_without_renderer() {
