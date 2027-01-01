@@ -298,9 +298,26 @@ fn all_records(db: &Connection) -> Result<Vec<(AutomationRecord, String)>> {
     Ok(out)
 }
 
-pub fn save_automation(
+// Fixtures that intentionally seed/replace a definition have no editor draft.
+#[cfg(test)]
+pub(super) fn save_automation(
     dir: &Path,
     automation: WorkflowAutomation,
+    now: DateTime<Utc>,
+) -> Result<AutomationRecord> {
+    let current = read_record(&open_store(dir)?, &automation.id)?;
+    save_if_unchanged(
+        dir,
+        automation,
+        current.as_ref().map(|(r, _)| &r.automation),
+        now,
+    )
+}
+
+pub(super) fn save_if_unchanged(
+    dir: &Path,
+    automation: WorkflowAutomation,
+    expected: Option<&WorkflowAutomation>,
     now: DateTime<Utc>,
 ) -> Result<AutomationRecord> {
     validate_automation(&automation)?;
@@ -308,6 +325,13 @@ pub fn save_automation(
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = read_record(&tx, &automation.id)?;
+    // Compare only the definition the editor loaded, not nextRunAt or live
+    // retries. A create/Save As expects a vacant ID, never an implicit overwrite.
+    if existing.as_ref().map(|(r, _)| &r.automation) != expected {
+        return Err(VoloError::Other(
+            "计划已变更、已删除或编号已被占用。请刷新并重新选择计划，或使用新编号。".into(),
+        ));
+    }
     let same_definition = existing
         .as_ref()
         .is_some_and(|(r, _)| r.automation == automation);
@@ -1341,6 +1365,60 @@ mod tests {
         assert_eq!(retry.retry_attempt, Some(1));
         assert_eq!(retry.scheduled_for, at(12, 15));
         retry
+    }
+
+    #[test]
+    fn stale_disable_neither_recreates_a_plan_nor_cancels_replacement_work() {
+        let dir = test_dir();
+        let original = automation("job", 15, true);
+        let disabled = automation("job", 15, false);
+        save_if_unchanged(&dir, original.clone(), None, at(12, 0)).unwrap();
+        delete_automation(&dir, "job").unwrap();
+        let pause = || save_if_unchanged(&dir, disabled.clone(), Some(&original), at(12, 16));
+        assert!(pause().is_err());
+        assert!(list_automations(&dir).unwrap().is_empty());
+
+        let retry = stage_retry(&dir);
+        assert!(pause().is_err());
+        assert!(save_if_unchanged(&dir, disabled, None, at(12, 16)).is_err());
+        assert_eq!(attempt_status(&dir, &retry), "pending");
+        assert_eq!(
+            list_automations(&dir).unwrap()[0].automation,
+            retry.automation
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disable_ignores_clock_progress_and_only_cancels_work_before_start() {
+        for running in [false, true] {
+            let dir = test_dir();
+            let original = retry_automation("job", 15, 2, 1);
+            let retry = stage_retry(&dir);
+            if running {
+                assert!(begin_attempt_with_clock(&dir, &retry, || at(12, 16)).unwrap());
+            }
+            let mut disabled = original.clone();
+            disabled.enabled = false;
+            let saved = save_if_unchanged(&dir, disabled, Some(&original), at(12, 16)).unwrap();
+            assert_eq!(
+                (saved.next_run_at.as_ref(), saved.retry_state.as_ref()),
+                (None, None)
+            );
+            if running {
+                assert_eq!(attempt_status(&dir, &retry), "running");
+                assert!(
+                    finish_attempt(&dir, &retry, AttemptOutcome::Failed, at(12, 17))
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                assert_eq!(attempt_status(&dir, &retry), "cancelled");
+            }
+            assert!(claim_due_automations(&dir, at(13, 0)).unwrap().is_empty());
+            assert_eq!(list_automations(&dir).unwrap(), vec![saved]);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     fn attempt_status(dir: &Path, claim: &DueAutomation) -> String {

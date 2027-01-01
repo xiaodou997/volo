@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { effectScope, ref } from 'vue';
 import { useAutomationPreflight } from '../src/automation/preflight.ts';
-import { useAutomationRecords } from '../src/automation/records.ts';
+import { canSaveAutomation, useAutomationRecords } from '../src/automation/records.ts';
 
 import {
   attemptLabel,
@@ -252,14 +252,68 @@ async function recordsFixture() {
   };
   const state = useAutomationRecords({
     list() { calls.push('list'); return store.list(); },
-    save(record) { calls.push('save:' + record.id); return store.save(record); },
+    save(record, expected) { calls.push('save:' + record.id); return store.save(record, expected); },
     remove(id) { calls.push('remove:' + id); return store.remove(id); },
   }, String);
   await state.refreshOverview();
   state.selectedAutomationId.value = a.id;
+  state.beginDraft(state.selectedRecord.value);
   store.list = async () => { throw 'read failed'; };
   return { ...state, a, b, store, calls };
 }
+
+test('an unlisted reference is allowed only on the original disabled plan', () => {
+  const original = buildIntervalAutomation('job', ' a ', 15, true);
+  const paused = { ...original, enabled: false };
+  assert.equal(canSaveAutomation(false, original, original), false);
+  assert.equal(canSaveAutomation(false, paused, original), true);
+  assert.equal(canSaveAutomation(false, paused, null), false);
+  assert.equal(canSaveAutomation(false, { ...paused, id: 'copy' }, original), false);
+  assert.equal(canSaveAutomation(false, { ...paused, workflowId: 'a' }, original), false);
+  assert.equal(canSaveAutomation(true, { ...original, workflowId: 'b' }, original), true);
+});
+
+test('overview refresh cannot silently rebase an edit or turn it into a create', async () => {
+  const f = await recordsFixture();
+  f.beginDraft({ ...f.a, nextRunAt: 'tomorrow', retryState: { attempt: 1 } });
+  const changed = { ...f.a, workflowId: 'replacement' };
+  const paused = { ...f.a, enabled: false };
+  for (const rows of [[changed], []]) {
+    f.store.list = async () => rows;
+    await f.refreshOverview();
+    f.store.save = async (record, expected) => {
+      assert.deepEqual(record, paused);
+      assert.deepEqual(expected, f.a);
+      throw new Error('conflict');
+    };
+    await assert.rejects(f.saveRecord(paused), /conflict/);
+    assert.deepEqual(f.original.value, f.a);
+    assert.equal(f.status.value, '');
+  }
+});
+
+test('Save As expects a free ID; only an acknowledged save advances the edit base', async () => {
+  const f = await recordsFixture();
+  const seen = [];
+  f.store.save = async (record, expected) => {
+    seen.push(expected);
+    return { ...record, nextRunAt: 'tomorrow' };
+  };
+  await f.saveRecord(f.b);
+  const paused = { ...f.b, enabled: false };
+  await f.saveRecord(paused);
+  assert.deepEqual(seen, [null, f.b]);
+  assert.deepEqual(f.original.value, paused);
+  for (const bad of [
+    null, f.a, f.b, { ...paused, workflowId: 'other' },
+    { ...paused, trigger: f.a.trigger }, { ...paused, retryPolicy: buildRetryPolicy(1, 1) },
+  ]) {
+    f.store.save = async () => bad;
+    await assert.rejects(f.saveRecord(paused), /回执/);
+    assert.equal(f.status.value, '');
+    assert.deepEqual(f.original.value, paused);
+  }
+});
 
 test('Save As selects the acknowledged record before reread; recovery never writes again', async () => {
   const f = await recordsFixture();

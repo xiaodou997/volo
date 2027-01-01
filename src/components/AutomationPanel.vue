@@ -15,7 +15,7 @@ import {
   type PermissionPreflightStatus,
 } from '../automation/model';
 import { useAutomationPreflight } from '../automation/preflight';
-import { useAutomationRecords } from '../automation/records';
+import { canSaveAutomation, useAutomationRecords } from '../automation/records';
 import AutomationJournal from './AutomationJournal.vue';
 import type { WorkflowOption } from '../workflow/model';
 
@@ -25,16 +25,16 @@ const props = defineProps<{
   permissionRevision: number;
 }>();
 
-defineEmits<{ retryWorkflows: [] }>();
+const emit = defineEmits<{ retryWorkflows: [] }>();
 
 const showJournal = ref(false);
 const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
 const {
   records, selectedAutomationId, selectedRecord, overviewError, status, busy,
-  refreshOverview, saveRecord, deleteRecord,
+  original, beginDraft, refreshOverview, saveRecord, deleteRecord,
 } = useAutomationRecords({
   list: () => invoke<AutomationRecord[]>('automation_list'),
-  save: (automation) => invoke<AutomationRecord>('automation_save', { automation }),
+  save: (automation, expected) => invoke<AutomationRecord>('automation_save', { automation, expected }),
   remove: (automationId) => invoke<void>('automation_delete', { automationId }),
 }, errorText);
 const id = ref('');
@@ -109,6 +109,13 @@ async function openNotifySettings() {
   }
 }
 
+const listed = computed(() => props.workflows.some(item => item.id === workflowId.value));
+const canSave = computed(() => canSaveAutomation(
+  props.workflowListState === 'ready' && listed.value,
+  { id: id.value, workflowId: workflowId.value, enabled: enabled.value },
+  original.value,
+));
+
 const savedWorkflowName = computed(() => {
   const savedId = selectedRecord.value?.workflowId;
   return props.workflows.find((item) => item.id === savedId)?.name || savedId || '未选择';
@@ -160,8 +167,9 @@ function toggleJournal() {
 
 function loadSelectedAutomation() {
   const record = selectedRecord.value;
-  if (!record) return;
+  if (!record) return newAutomation();
 
+  beginDraft(record);
   id.value = record.id;
   workflowId.value = record.workflowId;
   triggerType.value = record.trigger.type;
@@ -180,6 +188,7 @@ function loadSelectedAutomation() {
 
 function newAutomation() {
   selectedAutomationId.value = '';
+  beginDraft(null);
   id.value = '';
   workflowId.value = props.workflows[0]?.id ?? '';
   triggerType.value = 'interval';
@@ -195,7 +204,7 @@ function newAutomation() {
 }
 
 async function saveAutomation() {
-  if (busy.value) return;
+  if (busy.value || !canSave.value) return;
 
   refreshed.value = false;
   status.value = '';
@@ -250,6 +259,7 @@ async function manualRefresh() {
   status.value = '';
   error.value = '';
   // The permission card reports its own result and may still be checking.
+  if (props.workflowListState !== 'loading') emit('retryWorkflows');
   refreshPreflight();
   await refreshOverview();
   refreshed.value = !overviewError.value;
@@ -338,10 +348,16 @@ onMounted(() => {
         <span>Workflow</span>
         <select v-model="workflowId" class="field-control" :disabled="busy || !workflows.length">
           <option value="" disabled>请选择已保存 Workflow</option>
+          <option v-if="workflowId && !listed" disabled :value="workflowId">
+            {{ JSON.stringify(workflowId) }} · {{ workflowListState === 'ready' ? '不在可用列表中' : '待核对' }}
+          </option>
           <option v-for="workflow in workflows" :key="workflow.id" :value="workflow.id">
             {{ workflow.name }} · {{ workflow.id }}
           </option>
         </select>
+        <span v-if="workflowId && !listed && workflowListState === 'ready'" class="error-message">
+          工作流不在可用列表中。请刷新或手动选择其他工作流。
+        </span>
       </label>
 
       <section class="preflight-card">
@@ -476,11 +492,17 @@ onMounted(() => {
         <input v-model="enabled" type="checkbox" :disabled="busy" />
         <div>
           <strong>启用后台运行</strong>
-          <span>停用后 nextRunAt 会被清空；再次启用会从保存时刻重新计算下一次运行。</span>
+          <span>停用会取消排队和待重试任务，不中断已开始的运行。再次启用时重新计算下次运行时间。</span>
         </div>
       </label>
 
-      <button class="save-btn" :disabled="busy || !workflows.length" @click="saveAutomation">
+      <div
+        v-if="original && (workflowListState === 'failed' || (workflowListState === 'ready' && !listed))"
+        class="status-message"
+      >
+        保留原计划编号和工作流，取消勾选后仍可保存为停用状态。
+      </div>
+      <button class="save-btn" :disabled="busy || !canSave" @click="saveAutomation">
         {{ busy ? '处理中…' : '保存 Automation' }}
       </button>
 
@@ -498,7 +520,7 @@ onMounted(() => {
         未能读取工作流列表。
         <button class="ghost-btn" @click="$emit('retryWorkflows')">重新读取工作流</button>
       </div>
-      <div v-else-if="!workflows.length" class="error-message">
+      <div v-else-if="!workflows.length && !original" class="error-message">
         请先保存至少一个 Workflow，再创建 Automation。
       </div>
     </section>

@@ -1,7 +1,10 @@
+use std::path::PathBuf;
+
 use chrono::Utc;
 use tauri::{AppHandle, Manager};
 
 use crate::ai::tools::ToolRegistry;
+use crate::ai::workflow::commands::storage as workflows;
 use crate::core::capability::{capability_meta, RiskLevel};
 use crate::core::permission::{enforce_background, PermissionEngine};
 use crate::error::{Result, VoloError};
@@ -92,9 +95,37 @@ pub async fn automation_cancel_pending(
 pub async fn automation_save(
     app: AppHandle,
     automation: WorkflowAutomation,
+    expected: Option<WorkflowAutomation>,
 ) -> Result<AutomationRecord> {
-    let dir = storage::automations_dir(&app)?;
-    blocking(move || storage::save_automation(&dir, automation, Utc::now())).await
+    save_schedule(
+        storage::automations_dir(&app)?,
+        workflows::workflows_dir(&app)?,
+        automation,
+        expected,
+    )
+    .await
+}
+
+async fn save_schedule(
+    dir: PathBuf,
+    definitions: PathBuf,
+    automation: WorkflowAutomation,
+    expected: Option<WorkflowAutomation>,
+) -> Result<AutomationRecord> {
+    blocking(move || {
+        // A missing definition must not trap an enabled schedule. Only an
+        // existing, unchanged reference can be kept without resolving it.
+        let retaining = expected.as_ref().is_some_and(|old| {
+            old.id == automation.id && old.workflow_id == automation.workflow_id
+        });
+        if automation.enabled || !retaining {
+            // A point-in-time check, not a lock across files and SQLite.
+            // Execution still loads the latest definition and checks grants.
+            workflows::load_workflow(&definitions, &automation.workflow_id)?;
+        }
+        storage::save_if_unchanged(&dir, automation, expected.as_ref(), Utc::now())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -170,6 +201,50 @@ pub async fn permission_request_workflow_always(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_disabled_edits_can_retain_an_unavailable_exact_reference() {
+        let root = std::env::temp_dir().join(format!("volo-edit-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("automations");
+        let definitions = root.join("workflows");
+        let save = |job, old| save_schedule(dir.clone(), definitions.clone(), job, old);
+        let workflow = |id| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": "test", "steps": [{"type":"tool", "id":"a", "name":"fs_read"}]
+            }))
+            .unwrap()
+        };
+        let mut job: WorkflowAutomation = serde_json::from_value(serde_json::json!({
+            "id":"job", "workflowId":" a ", "enabled":true,
+            "trigger":{"type":"daily", "hour":9, "minute":30}
+        }))
+        .unwrap();
+        workflows::save_workflow(&definitions, &workflow("a")).unwrap();
+        assert!(save(job.clone(), None).await.is_err());
+        workflows::save_workflow(&definitions, &workflow(" a ")).unwrap();
+        let old = save(job.clone(), None).await.unwrap().automation;
+        workflows::delete_workflow(&definitions, " a ").unwrap();
+        assert!(save(job.clone(), Some(old.clone())).await.is_err());
+        job.enabled = false;
+        assert!(save(job.clone(), None).await.is_err());
+        let paused = save(job.clone(), Some(old)).await.unwrap();
+        assert_eq!(paused.automation, job);
+        assert!(paused.next_run_at.is_none());
+        job.workflow_id = "b".into();
+        assert!(save(job.clone(), Some(paused.automation.clone()))
+            .await
+            .is_err());
+        job.workflow_id = "a".into();
+        job.enabled = true;
+        assert_eq!(
+            save(job.clone(), Some(paused.automation))
+                .await
+                .unwrap()
+                .automation,
+            job
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn workflow_permission_lookup_preserves_the_saved_id() {
