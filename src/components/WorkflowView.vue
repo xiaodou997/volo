@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from 'vue';
+import { computed, onMounted, ref, shallowRef } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { useWorkflowLibrary } from '../workflow/library';
 import { useRunHistory } from '../workflow/history';
 import {
   DEFAULT_WORKFLOW_INPUT,
@@ -16,7 +17,6 @@ import {
   workflowStatusLabel,
   type WorkflowDefinition,
   type WorkflowExecution,
-  type WorkflowOption,
   type WorkflowRunRecord,
 } from '../workflow/model';
 
@@ -25,15 +25,20 @@ defineEmits<{ back: [] }>();
 const workflowText = ref(DEFAULT_WORKFLOW_TEXT);
 const inputText = ref(DEFAULT_WORKFLOW_INPUT);
 const running = ref(false);
-const storageBusy = ref(false);
-const selectedWorkflowId = ref('');
-const storageStatus = ref('');
+const {
+  savedWorkflows, selectedWorkflowId, selected, reading, storageBusy, storageStatus,
+  storageError, listError, refreshWorkflows, saveDefinition, deleteDefinition,
+} = useWorkflowLibrary({
+  list: () => invoke<WorkflowDefinition[]>('workflow_list'),
+  save: workflow => invoke<WorkflowDefinition>('workflow_save', { workflow }),
+  remove: workflowId => invoke<string>('workflow_delete', { workflowId }),
+}, errorText);
+const savedOptions = computed(() => toWorkflowOptions(savedWorkflows.value));
+const snapshotText = ref<string | null>(null);
 const error = ref('');
 const resultMode = ref<'current' | 'history'>('current');
 
 // 完整定义、execution 和 history 都按整体值替换，不需要 Vue 深层代理。
-const savedWorkflows = shallowRef<WorkflowDefinition[]>([]);
-const savedOptions = shallowRef<WorkflowOption[]>([]);
 const execution = shallowRef<WorkflowExecution | null>(null);
 const lastWorkflow = shallowRef<WorkflowDefinition | null>(null);
 const { runHistory, historyBusy, historyError, refreshRunHistory } = useRunHistory(
@@ -64,86 +69,39 @@ function formatRunStartedAt(value: string): string {
   });
 }
 
-async function refreshWorkflows(selectId?: string) {
-  const workflows = await invoke<WorkflowDefinition[]>('workflow_list');
-  savedWorkflows.value = workflows;
-  savedOptions.value = toWorkflowOptions(workflows);
-
-  if (selectId && workflows.some((workflow) => workflow.id === selectId)) {
-    selectedWorkflowId.value = selectId;
-  } else if (
-    selectedWorkflowId.value &&
-    !workflows.some((workflow) => workflow.id === selectedWorkflowId.value)
-  ) {
-    selectedWorkflowId.value = '';
-  }
-}
-
 function openRunHistory() {
   resultMode.value = 'history';
   void refreshRunHistory();
 }
 
 function loadSelectedWorkflow() {
-  const workflow = savedWorkflows.value.find(
-    (item) => item.id === selectedWorkflowId.value,
-  );
+  const workflow = selected.value;
   if (!workflow) return;
-
   workflowText.value = JSON.stringify(workflow, null, 2);
+  snapshotText.value = workflowText.value;
   execution.value = null;
   lastWorkflow.value = null;
   error.value = '';
-  storageStatus.value = `已加载 ${workflow.name}`;
+  storageError.value = '';
+  storageStatus.value = '已加载 ' + workflow.name;
 }
 
 async function saveWorkflowDefinition() {
   if (storageBusy.value) return;
-
-  error.value = '';
-  storageStatus.value = '';
-
+  const snapshot = workflowText.value;
   try {
-    const workflow = parseWorkflowDefinition(workflowText.value);
-    const previousId = selectedWorkflowId.value;
-    storageBusy.value = true;
-
-    await invoke('workflow_save', { workflow });
-    await refreshWorkflows(workflow.id);
-    storageStatus.value =
-      previousId && previousId !== workflow.id
-        ? `已另存为 ${workflow.name}`
-        : `已保存 ${workflow.name}`;
-  } catch (value) {
-    error.value = errorText(value);
-  } finally {
-    storageBusy.value = false;
+    if (await saveDefinition(parseWorkflowDefinition(snapshot))) snapshotText.value = snapshot;
+  } catch (e) {
+    storageStatus.value = '';
+    storageError.value = errorText(e);
   }
 }
 
 async function deleteSelectedWorkflow() {
-  if (storageBusy.value || !selectedWorkflowId.value) return;
-
-  const workflow = savedWorkflows.value.find(
-    (item) => item.id === selectedWorkflowId.value,
-  );
-  if (!workflow) return;
-  if (!window.confirm(`删除 Workflow「${workflow.name}」？`)) return;
-
-  error.value = '';
-  storageStatus.value = '';
-
-  try {
-    storageBusy.value = true;
-    await invoke('workflow_delete', { workflowId: workflow.id });
-    selectedWorkflowId.value = '';
-    await refreshWorkflows();
-    storageStatus.value = `已删除 ${workflow.name}`;
-  } catch (value) {
-    error.value = errorText(value);
-  } finally {
-    storageBusy.value = false;
-  }
+  const workflow = selected.value;
+  if (storageBusy.value || !workflow) return;
+  if (!window.confirm('删除 Workflow「' + workflow.name + '」（' + workflow.id + '）？')) return;
+  if (await deleteDefinition(workflow)) snapshotText.value = null;
 }
 
 async function runWorkflow() {
@@ -173,9 +131,7 @@ async function runWorkflow() {
 }
 
 onMounted(() => {
-  void refreshWorkflows().catch((value) => {
-    error.value = errorText(value);
-  });
+  void refreshWorkflows();
   void refreshRunHistory();
 });
 </script>
@@ -204,6 +160,7 @@ onMounted(() => {
             v-model="selectedWorkflowId"
             class="workflow-select"
             :disabled="storageBusy"
+            :title="selected ? selected.name + ' · ' + selected.id : undefined"
             aria-label="已保存 Workflow"
             @change="loadSelectedWorkflow"
           >
@@ -213,9 +170,12 @@ onMounted(() => {
               :key="workflow.id"
               :value="workflow.id"
             >
-              {{ workflow.name }}
+              {{ workflow.name }} · {{ workflow.id }}
             </option>
           </select>
+          <button class="secondary-btn" :disabled="storageBusy || reading" @click="refreshWorkflows">
+            {{ reading ? '读取中…' : '刷新列表' }}
+          </button>
           <button
             class="secondary-btn"
             :disabled="storageBusy"
@@ -232,9 +192,11 @@ onMounted(() => {
           </button>
         </div>
 
-        <div v-if="storageStatus" class="storage-status">
-          {{ storageStatus }}
+        <div v-if="storageStatus" class="storage-status" role="status">
+          {{ storageStatus }}<span v-if="snapshotText !== null && workflowText !== snapshotText">，后续修改尚未保存</span>
         </div>
+        <div v-if="storageError" class="library-error" role="alert">{{ storageError }}</div>
+        <div v-if="listError" class="library-error" role="alert">列表未更新：{{ listError }}</div>
 
         <div class="pane-title workflow-title">
           <strong>Workflow JSON</strong>
@@ -492,12 +454,14 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
   min-height: 32px;
 }
 
 .workflow-select {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 110px;
   height: 30px;
   padding: 0 8px;
   border: 1px solid var(--border-color);
@@ -542,6 +506,25 @@ onMounted(() => {
 .workflow-select:disabled {
   cursor: default;
   opacity: 0.55;
+}
+
+@media (max-width: 660px) {
+  .workflow-select { flex-basis: 100%; }
+  .library-bar button { padding-inline: 5px; flex: 1; white-space: nowrap; }
+}
+
+.library-error,
+.storage-status {
+  overflow-wrap: anywhere;
+  max-height: 3.4em;
+  overflow: auto;
+  flex-shrink: 0;
+}
+
+.library-error {
+  margin-top: 5px;
+  color: var(--danger-color);
+  font-size: 11px;
 }
 
 .storage-status {

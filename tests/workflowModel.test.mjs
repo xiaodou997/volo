@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { effectScope } from 'vue';
 import { useRunHistory } from '../src/workflow/history.ts';
+import { pendingWorkflowWrite, useWorkflowLibrary } from '../src/workflow/library.ts';
 
 import {
   DEFAULT_WORKFLOW_TEXT,
@@ -185,4 +186,130 @@ test('an automation blocked from replay explains why without hiding the failing 
   assert.match(workflowRunErrorText(run), /本次不自动重试。permission denied$/);
   assert.equal(workflowRunErrorText({ ...run, source: 'manual' }), 'permission denied');
   assert.equal(workflowRunErrorText({ ...run, retryBlockedByPriorStep: undefined }), 'permission denied');
+});
+
+const definition = (id, name = id) => ({
+  id, name, steps: [{ id: 'read', type: 'tool', name: 'clipboard_read' }],
+});
+
+function editor(store) {
+  const scope = effectScope();
+  const library = scope.run(() => useWorkflowLibrary(store, String));
+  return { ...library, close: () => scope.stop() };
+}
+
+test('save uses the returned definition, reorders replacements and keeps read failures separate', async () => {
+  let reads = 0;
+  const a = definition('a', 'Alpha');
+  const canonical = { ...definition('b', 'ALPHA'), steps: [{ ...a.steps[0], args: {} }] };
+  const view = editor({
+    async list() {
+      if (++reads > 1) throw 'unavailable';
+      return [a, definition('c', 'charlie'), definition('b', 'Zulu')];
+    },
+    save: async () => canonical,
+    remove: async id => id,
+  });
+  await view.refreshWorkflows();
+  view.selectedWorkflowId.value = 'a';
+  assert.ok(await view.saveDefinition({ ...definition('b', 'ALPHA'), editorOnly: true }));
+  assert.equal(view.selected.value, canonical);
+  assert.deepEqual(view.savedWorkflows.value.map(w => w.id), ['a', 'b', 'c']);
+  assert.match(view.storageStatus.value, /另存为 ALPHA/);
+  assert.equal(reads, 1);
+  await view.refreshWorkflows();
+  assert.equal(view.listError.value, 'unavailable');
+  assert.equal(view.selected.value, canonical);
+  assert.match(view.storageStatus.value, /另存为 ALPHA/);
+  assert.ok(await view.deleteDefinition(canonical));
+  assert.equal(view.selectedWorkflowId.value, '');
+  assert.deepEqual(view.savedWorkflows.value.map(w => w.id), ['a', 'c']);
+  assert.equal(reads, 2);
+  view.close();
+});
+
+test('an overlapping snapshot or read error cannot undo an acknowledgement', async () => {
+  for (const stale of ['success', 'failure', 'same turn']) {
+    let reads = 0;
+    const first = Promise.withResolvers();
+    const saved = definition('b');
+    const view = editor({
+      list: () => ++reads === 1 ? first.promise : Promise.resolve([definition('a'), saved]),
+      save: async () => saved,
+    });
+    const reading = view.refreshWorkflows();
+    const writing = view.saveDefinition(saved);
+    if (stale !== 'same turn') await writing;
+    if (stale === 'failure') first.reject('old error');
+    else first.resolve([definition('a')]);
+    await Promise.all([reading, writing]);
+    assert.equal(reads, 2);
+    assert.equal(view.listError.value, '');
+    assert.equal(view.selected.value, saved);
+    assert.equal(view.savedWorkflows.value.length, 2);
+    view.close();
+  }
+});
+
+test('missing or mismatched receipts never mutate the list or claim success', async () => {
+  const a = definition('a');
+  for (const response of [null, definition('other'), { ...a, steps: [] }]) {
+    const view = editor({
+      list: async () => [a],
+      save: async () => response,
+      remove: async () => response?.id === 'a' ? 'a ' : response?.id,
+    });
+    await view.refreshWorkflows();
+    view.selectedWorkflowId.value = 'a';
+    for (const operation of [view.saveDefinition, view.deleteDefinition]) {
+      assert.equal(await operation(a), false);
+      assert.equal(view.selected.value, a);
+      assert.match(view.storageError.value, /回执/);
+      assert.equal(view.storageStatus.value, '');
+    }
+    view.close();
+  }
+});
+
+test('Back and reopen joins one pending write, never replaying or selecting in the new editor', async () => {
+  for (const action of ['save', 'delete', 'lost save', 'lost delete']) {
+    const a = definition('a');
+    const b = definition('b');
+    const gate = Promise.withResolvers();
+    let rows = [a];
+    let reads = 0;
+    let writes = 0;
+    async function commit(result, next) {
+      writes++;
+      await gate.promise;
+      rows = next;
+      if (action.startsWith('lost')) throw 'receipt timeout';
+      return result;
+    }
+    const store = {
+      list: async () => { reads++; return rows; },
+      save: () => commit(b, [a, b]),
+      remove: () => commit(a.id, []),
+    };
+    const first = editor(store);
+    await first.refreshWorkflows();
+    const writing = action.endsWith('save') ? first.saveDefinition(b) : first.deleteDefinition(a);
+    first.close();
+    const second = editor(store);
+    const reading = second.refreshWorkflows();
+    assert.ok(pendingWorkflowWrite());
+    assert.equal(second.storageBusy.value, true);
+    assert.equal(await second.saveDefinition(b), false);
+    assert.equal(reads, 1);
+    gate.resolve();
+    await Promise.all([writing, reading]);
+    assert.equal(pendingWorkflowWrite(), null);
+    assert.deepEqual(second.savedWorkflows.value, rows);
+    assert.equal(second.selectedWorkflowId.value, '');
+    assert.equal(second.storageStatus.value, '');
+    assert.equal(second.storageError.value, action.startsWith('lost') ? 'receipt timeout' : '');
+    assert.equal(reads, 2);
+    assert.equal(writes, 1);
+    second.close();
+  }
 });

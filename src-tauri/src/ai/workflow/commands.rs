@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -94,22 +95,51 @@ pub(crate) fn load_saved_workflow(app: &AppHandle, workflow_id: &str) -> Result<
     storage::load_workflow(&storage::workflows_dir(app)?, workflow_id)
 }
 
+// Directory scans and synchronous file replacement must not block the
+// webview thread or a Tokio executor. A failed join is not a retry signal.
+async fn workflow_io<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| VoloError::Other(format!("工作流存储任务未返回结果: {error}")))?
+}
+
 /// 列出已持久化的 Workflow 定义。
 #[tauri::command]
-pub fn workflow_list(app: AppHandle) -> Result<Vec<Workflow>> {
-    storage::list_workflows(&storage::workflows_dir(&app)?)
+pub async fn workflow_list(app: AppHandle) -> Result<Vec<Workflow>> {
+    let dir = storage::workflows_dir(&app)?;
+    workflow_io(move || storage::list_workflows(&dir)).await
+}
+
+async fn save_definition(dir: PathBuf, workflow: Workflow) -> Result<Workflow> {
+    workflow_io(move || {
+        storage::save_workflow(&dir, &workflow)?;
+        // Return the validated, serde-normalized definition actually written.
+        // This is a write acknowledgement, not a second read of the directory.
+        Ok(workflow)
+    })
+    .await
 }
 
 /// 保存或覆盖一个 Workflow 定义。
 #[tauri::command]
-pub fn workflow_save(app: AppHandle, workflow: Workflow) -> Result<()> {
-    storage::save_workflow(&storage::workflows_dir(&app)?, &workflow)
+pub async fn workflow_save(app: AppHandle, workflow: Workflow) -> Result<Workflow> {
+    save_definition(storage::workflows_dir(&app)?, workflow).await
 }
 
-/// 删除一个已持久化的 Workflow 定义。
+async fn delete_definition(dir: PathBuf, id: String) -> Result<String> {
+    workflow_io(move || {
+        storage::delete_workflow(&dir, &id)?;
+        Ok(id)
+    })
+    .await
+}
+
+/// 删除一个已持久化的 Workflow 定义，返回已删除的确切编号。
 #[tauri::command]
-pub fn workflow_delete(app: AppHandle, workflow_id: String) -> Result<()> {
-    storage::delete_workflow(&storage::workflows_dir(&app)?, &workflow_id)
+pub async fn workflow_delete(app: AppHandle, workflow_id: String) -> Result<String> {
+    delete_definition(storage::workflows_dir(&app)?, workflow_id).await
 }
 
 /// 列出最近的 Workflow 执行审计记录；workflow_id 为空时返回所有 Workflow。
@@ -119,9 +149,7 @@ pub async fn workflow_list_runs(
     workflow_id: Option<String>,
 ) -> Result<Vec<history::WorkflowRunRecord>> {
     let dir = history::workflow_runs_dir(&app)?;
-    tokio::task::spawn_blocking(move || history::list_runs(&dir, workflow_id.as_deref()))
-        .await
-        .map_err(|error| VoloError::Other(format!("读取运行记录的任务失败: {error}")))?
+    workflow_io(move || history::list_runs(&dir, workflow_id.as_deref())).await
 }
 
 /// 前台手动执行一个 Workflow。
@@ -212,6 +240,44 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn definition_receipts_match_storage_and_preserve_exact_ids() {
+        let dir = std::env::temp_dir().join(format!("volo-receipt-{}", uuid::Uuid::new_v4()));
+        let draft = serde_json::json!({
+            "id": " A ", "name": "Daily", "editorOnly": true,
+            "steps": [{"id": "read", "type": "tool", "name": "clipboard_read"}]
+        });
+        let saved = save_definition(dir.clone(), serde_json::from_value(draft).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(saved, storage::load_workflow(&dir, " A ").unwrap());
+        let payload = serde_json::to_value(&saved).unwrap();
+        assert!(payload.get("editorOnly").is_none());
+        assert_eq!(payload["steps"][0]["args"], serde_json::json!({}));
+
+        let mut invalid = saved.clone();
+        invalid.steps.clear();
+        assert!(save_definition(dir.clone(), invalid).await.is_err());
+        assert!(delete_definition(dir.clone(), "A".into()).await.is_err());
+        assert_eq!(storage::list_workflows(&dir).unwrap(), vec![saved]);
+        assert_eq!(
+            delete_definition(dir.clone(), " A ".into()).await.unwrap(),
+            " A "
+        );
+        assert!(storage::list_workflows(&dir).unwrap().is_empty());
+        assert!(delete_definition(dir.clone(), " A ".into()).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn storage_work_leaves_the_current_thread_executor() {
+        let caller = std::thread::current().id();
+        let worker = workflow_io(|| Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(worker, caller);
+    }
 
     #[test]
     fn workflow_principal_is_stable_and_isolated_from_agent() {
