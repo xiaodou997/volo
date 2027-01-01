@@ -169,6 +169,9 @@ async fn commit_outcome(
 }
 
 #[cfg(test)]
+mod restart;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ai::automation::storage::{list_automations, save_automation, start_next};
