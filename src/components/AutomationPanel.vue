@@ -12,6 +12,7 @@ import {
   parseDailyTime,
   type AutomationPermissionPreflight,
   type AutomationRecord,
+  type AutomationTarget,
   type PermissionPreflightStatus,
 } from '../automation/model';
 import { useAutomationPreflight } from '../automation/preflight';
@@ -31,11 +32,11 @@ const showJournal = ref(false);
 const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
 const {
   records, selectedAutomationId, selectedRecord, overviewError, status, busy,
-  original, beginDraft, refreshOverview, saveRecord, deleteRecord,
+  original, draftConflict, beginDraft, refreshOverview, saveRecord, deleteRecord,
 } = useAutomationRecords({
   list: () => invoke<AutomationRecord[]>('automation_list'),
   save: (automation, expected) => invoke<AutomationRecord>('automation_save', { automation, expected }),
-  remove: (automationId) => invoke<void>('automation_delete', { automationId }),
+  remove: (expected) => invoke<AutomationTarget>('automation_delete', { expected }),
 }, errorText);
 const id = ref('');
 const workflowId = ref('');
@@ -110,7 +111,7 @@ async function openNotifySettings() {
 }
 
 const listed = computed(() => props.workflows.some(item => item.id === workflowId.value));
-const canSave = computed(() => canSaveAutomation(
+const canSave = computed(() => !(draftConflict.value && original.value?.id === id.value) && canSaveAutomation(
   props.workflowListState === 'ready' && listed.value,
   { id: id.value, workflowId: workflowId.value, enabled: enabled.value },
   original.value,
@@ -239,9 +240,13 @@ async function saveAutomation() {
 }
 
 async function deleteAutomation() {
-  const record = selectedRecord.value;
-  if (busy.value || !record) return;
-  if (!window.confirm(`删除 Automation「${record.id}」？`)) return;
+  const record = original.value;
+  if (busy.value || !record || draftConflict.value) return;
+  if (!window.confirm([
+    `删除已保存的计划「${record.id}」？`,
+    `工作流：${JSON.stringify(record.workflowId)} · ${automationTriggerLabel(record)}`,
+    '将取消排队和待重试任务，不中断已开始的运行。',
+  ].join('\n'))) return;
 
   refreshed.value = false;
   status.value = '';
@@ -328,9 +333,17 @@ onMounted(() => {
           </option>
         </select>
         <button class="ghost-btn" :disabled="busy" @click="newAutomation">新建</button>
-        <button class="danger-btn" :disabled="busy || !selectedRecord" @click="deleteAutomation">
+        <button class="danger-btn" :disabled="busy || !original || draftConflict" @click="deleteAutomation">
           删除
         </button>
+      </div>
+
+      <div v-if="draftConflict" class="error-message" role="alert">
+        <template v-if="selectedRecord">
+          计划已变更。草稿已保留，重新载入将替换草稿。
+          <button class="ghost-btn" :disabled="busy" @click="loadSelectedAutomation">重新载入计划</button>
+        </template>
+        <template v-else>原计划不在列表中。可更换编号另存，或重新选择计划。</template>
       </div>
 
       <label class="field-block">

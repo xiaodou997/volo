@@ -9,7 +9,7 @@ use crate::core::capability::{capability_meta, RiskLevel};
 use crate::core::permission::{enforce_background, PermissionEngine};
 use crate::error::{Result, VoloError};
 
-use super::{dispatch::blocking, preflight, storage, AutomationRecord, WorkflowAutomation};
+use super::{dispatch::blocking, preflight, storage, WorkflowAutomation};
 
 fn normalize_background_resource(
     capability: &str,
@@ -55,9 +55,9 @@ fn normalize_background_resource(
 }
 
 #[tauri::command]
-pub async fn automation_list(app: AppHandle) -> Result<Vec<AutomationRecord>> {
+pub async fn automation_list(app: AppHandle) -> Result<Vec<storage::EditorRecord>> {
     let dir = storage::automations_dir(&app)?;
-    blocking(move || storage::list_automations(&dir)).await
+    blocking(move || storage::list_for_editor(&dir)).await
 }
 
 #[tauri::command]
@@ -95,8 +95,8 @@ pub async fn automation_cancel_pending(
 pub async fn automation_save(
     app: AppHandle,
     automation: WorkflowAutomation,
-    expected: Option<WorkflowAutomation>,
-) -> Result<AutomationRecord> {
+    expected: Option<storage::EditTarget>,
+) -> Result<storage::EditorRecord> {
     save_schedule(
         storage::automations_dir(&app)?,
         workflows::workflows_dir(&app)?,
@@ -110,8 +110,8 @@ async fn save_schedule(
     dir: PathBuf,
     definitions: PathBuf,
     automation: WorkflowAutomation,
-    expected: Option<WorkflowAutomation>,
-) -> Result<AutomationRecord> {
+    expected: Option<storage::EditTarget>,
+) -> Result<storage::EditorRecord> {
     blocking(move || {
         // A missing definition must not trap an enabled schedule. Only an
         // existing, unchanged reference can be kept without resolving it.
@@ -129,9 +129,16 @@ async fn save_schedule(
 }
 
 #[tauri::command]
-pub async fn automation_delete(app: AppHandle, automation_id: String) -> Result<()> {
+pub async fn automation_delete(
+    app: AppHandle,
+    expected: storage::EditTarget,
+) -> Result<storage::EditTarget> {
     let dir = storage::automations_dir(&app)?;
-    blocking(move || storage::delete_automation(&dir, &automation_id)).await
+    blocking(move || {
+        storage::delete_if_unchanged(&dir, &expected)?;
+        Ok(expected)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -222,24 +229,26 @@ mod tests {
         workflows::save_workflow(&definitions, &workflow("a")).unwrap();
         assert!(save(job.clone(), None).await.is_err());
         workflows::save_workflow(&definitions, &workflow(" a ")).unwrap();
-        let old = save(job.clone(), None).await.unwrap().automation;
+        let old = save(job.clone(), None).await.unwrap().target();
         workflows::delete_workflow(&definitions, " a ").unwrap();
         assert!(save(job.clone(), Some(old.clone())).await.is_err());
         job.enabled = false;
         assert!(save(job.clone(), None).await.is_err());
         let paused = save(job.clone(), Some(old)).await.unwrap();
-        assert_eq!(paused.automation, job);
-        assert!(paused.next_run_at.is_none());
+        assert_eq!(paused.record.automation, job);
+        assert!(paused.record.next_run_at.is_none());
         job.workflow_id = "b".into();
-        assert!(save(job.clone(), Some(paused.automation.clone()))
-            .await
-            .is_err());
+        let mut forged = paused.target();
+        forged.workflow_id = "b".into();
+        assert!(save(job.clone(), Some(forged)).await.is_err());
+        assert!(save(job.clone(), Some(paused.target())).await.is_err());
         job.workflow_id = "a".into();
         job.enabled = true;
         assert_eq!(
-            save(job.clone(), Some(paused.automation))
+            save(job.clone(), Some(paused.target()))
                 .await
                 .unwrap()
+                .record
                 .automation,
             job
         );

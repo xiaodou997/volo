@@ -242,18 +242,18 @@ test('mismatched, deselected, and disposed workflow checks never publish readine
 });
 
 async function recordsFixture() {
-  const a = buildIntervalAutomation('a', 'original', 10, true);
-  const b = buildIntervalAutomation('b', 'new', 30, true);
+  const a = { ...buildIntervalAutomation('a', 'original', 10, true), revision: 'v1' };
+  const b = { ...buildIntervalAutomation('b', 'new', 30, true), revision: 'v2' };
   const calls = [];
   const store = {
     list: async () => [a],
     save: async (record) => record,
-    remove: async () => {},
+    remove: async (expected) => expected,
   };
   const state = useAutomationRecords({
     list() { calls.push('list'); return store.list(); },
     save(record, expected) { calls.push('save:' + record.id); return store.save(record, expected); },
-    remove(id) { calls.push('remove:' + id); return store.remove(id); },
+    remove(expected) { calls.push('remove:' + expected.id); return store.remove(expected); },
   }, String);
   await state.refreshOverview();
   state.selectedAutomationId.value = a.id;
@@ -275,21 +275,68 @@ test('an unlisted reference is allowed only on the original disabled plan', () =
 
 test('overview refresh cannot silently rebase an edit or turn it into a create', async () => {
   const f = await recordsFixture();
-  f.beginDraft({ ...f.a, nextRunAt: 'tomorrow', retryState: { attempt: 1 } });
-  const changed = { ...f.a, workflowId: 'replacement' };
+  const loaded = { ...f.a, nextRunAt: 'tomorrow', retryState: { attempt: 1 } };
+  f.beginDraft(loaded);
+  const changed = { ...f.a, workflowId: 'replacement', revision: 'v3' };
   const paused = { ...f.a, enabled: false };
   for (const rows of [[changed], []]) {
     f.store.list = async () => rows;
     await f.refreshOverview();
     f.store.save = async (record, expected) => {
       assert.deepEqual(record, paused);
-      assert.deepEqual(expected, f.a);
+      assert.deepEqual(expected, { id: 'a', workflowId: 'original', revision: 'v1' });
       throw new Error('conflict');
     };
     await assert.rejects(f.saveRecord(paused), /conflict/);
-    assert.deepEqual(f.original.value, f.a);
+    assert.equal(f.original.value, loaded);
     assert.equal(f.status.value, '');
   }
+});
+
+test('overview reads never authorize deleting a changed or identically recreated plan', async () => {
+  for (const same of [false, true]) {
+    const f = await recordsFixture();
+    const next = { ...(same ? f.a : f.b), id: f.a.id, revision: 'v3' };
+    f.store.list = async () => [next];
+    await f.refreshOverview();
+    assert.equal(f.original.value, f.a);
+    assert.equal(f.selectedRecord.value, next);
+    assert.equal(f.draftConflict.value, true);
+    await assert.rejects(f.deleteRecord(() => assert.fail('reset')), /重新载入/);
+    assert.deepEqual(f.calls, ['list', 'list']);
+
+    f.beginDraft(f.selectedRecord.value);
+    assert.equal(f.draftConflict.value, false);
+    f.store.remove = async (expected) => {
+      assert.deepEqual(expected, { id: 'a', workflowId: next.workflowId, revision: 'v3' });
+      return expected;
+    };
+    f.store.list = async () => [];
+    await f.deleteRecord(() => {});
+    assert.equal(f.original.value, null);
+    assert.equal(f.status.value, '已删除 a');
+  }
+});
+
+test('a retry projection does not change the delete target; a wrong receipt cannot clear it', async () => {
+  const f = await recordsFixture();
+  const row = { ...f.a, nextRunAt: 'tomorrow', retryState: { attempt: 1 } };
+  f.store.list = async () => [row];
+  await f.refreshOverview();
+  assert.equal(f.draftConflict.value, false);
+  for (const reply of [null, { ...f.a, revision: 'old' }]) {
+    f.store.remove = async (expected) => {
+      assert.deepEqual(expected, { id: 'a', workflowId: 'original', revision: 'v1' });
+      return reply;
+    };
+    await assert.rejects(f.deleteRecord(() => assert.fail('reset')), /回执/);
+    assert.equal(f.original.value, f.a);
+    assert.equal(f.status.value, '');
+  }
+  f.store.remove = async (expected) => expected;
+  f.store.list = async () => [];
+  await f.deleteRecord(() => {});
+  assert.equal(f.original.value, null);
 });
 
 test('Save As expects a free ID; only an acknowledged save advances the edit base', async () => {
@@ -297,21 +344,22 @@ test('Save As expects a free ID; only an acknowledged save advances the edit bas
   const seen = [];
   f.store.save = async (record, expected) => {
     seen.push(expected);
-    return { ...record, nextRunAt: 'tomorrow' };
+    return { ...record, revision: expected ? 'v3' : 'v2', nextRunAt: 'tomorrow' };
   };
   await f.saveRecord(f.b);
   const paused = { ...f.b, enabled: false };
   await f.saveRecord(paused);
-  assert.deepEqual(seen, [null, f.b]);
-  assert.deepEqual(f.original.value, paused);
+  assert.deepEqual(seen, [null, { id: 'b', workflowId: 'new', revision: 'v2' }]);
+  const receipt = { ...paused, revision: 'v3', nextRunAt: 'tomorrow' };
+  assert.deepEqual(f.original.value, receipt);
   for (const bad of [
-    null, f.a, f.b, { ...paused, workflowId: 'other' },
+    null, f.a, f.b, { ...paused, workflowId: 'other' }, { ...paused, revision: '' },
     { ...paused, trigger: f.a.trigger }, { ...paused, retryPolicy: buildRetryPolicy(1, 1) },
   ]) {
     f.store.save = async () => bad;
     await assert.rejects(f.saveRecord(paused), /回执/);
     assert.equal(f.status.value, '');
-    assert.deepEqual(f.original.value, paused);
+    assert.deepEqual(f.original.value, receipt);
   }
 });
 

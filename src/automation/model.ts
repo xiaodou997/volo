@@ -59,9 +59,12 @@ export interface WorkflowAutomation {
 }
 
 export interface AutomationRecord extends WorkflowAutomation {
+  revision: string;
   nextRunAt?: string;
   retryState?: AutomationRetryState;
 }
+
+export type AutomationTarget = Pick<AutomationRecord, 'id' | 'workflowId' | 'revision'>;
 
 function validateAutomationIdentity(id: string, workflowId: string) {
   if (!id.trim()) {
