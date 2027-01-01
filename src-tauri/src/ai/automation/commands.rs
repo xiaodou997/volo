@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use tauri::{AppHandle, Manager};
@@ -159,21 +159,14 @@ fn permission_workflow_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-/// 为已保存 Workflow 主动发起一次标准后台权限审批。
-///
-/// 不直接写授权表：Medium / High / Critical 仍走现有 permission-request UI。
-/// 审批完成后再做 background 裁决，因此只有 Always 能满足无人值守执行。
-#[tauri::command]
-pub async fn permission_request_workflow_always(
-    app: AppHandle,
-    workflow_id: String,
-    capability: String,
+// 校验已保存定义和解析文件路径放在同一次阻塞任务内，不在这里发起审批。
+fn prepare_approval(
+    definitions: &Path,
+    workflow_id: &str,
+    capability: &str,
     resource: Option<String>,
-) -> Result<()> {
-    let workflow_id = permission_workflow_id(&workflow_id)?;
-
-    // 只允许给真实、当前可加载的已保存 Workflow 预授权，避免产生孤儿 principal grant。
-    crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
+) -> Result<(String, Option<String>)> {
+    workflows::load_workflow(definitions, workflow_id)?;
 
     let capability = capability.trim();
     if capability.is_empty() {
@@ -195,14 +188,33 @@ pub async fn permission_request_workflow_always(
     }
 
     let resource = normalize_background_resource(capability, resource)?;
-    let principal = crate::ai::workflow::commands::workflow_principal(workflow_id);
+    Ok((capability.to_owned(), resource))
+}
+
+/// 为已保存 Workflow 主动发起一次标准后台权限审批。
+///
+/// 不直接写授权表：Medium / High / Critical 仍走现有 permission-request UI。
+/// 审批完成后再做 background 裁决，因此只有 Always 能满足无人值守执行。
+#[tauri::command]
+pub async fn permission_request_workflow_always(
+    app: AppHandle,
+    workflow_id: String,
+    capability: String,
+    resource: Option<String>,
+) -> Result<()> {
+    let principal =
+        crate::ai::workflow::commands::workflow_principal(permission_workflow_id(&workflow_id)?);
+    let definitions = workflows::workflows_dir(&app)?;
+    let (capability, resource) =
+        blocking(move || prepare_approval(&definitions, &workflow_id, &capability, resource))
+            .await?;
     let engine = app.state::<PermissionEngine>();
     engine
-        .request_persistent_approval(&app, &principal, capability, resource.as_deref())
+        .request_persistent_approval(&app, &principal, &capability, resource.as_deref())
         .await?;
 
     // Once / Session 仍不具备后台语义；必须最终存在匹配的 Always grant。
-    enforce_background(&engine, &principal, capability, resource.as_deref())
+    enforce_background(&engine, &principal, &capability, resource.as_deref())
 }
 
 #[cfg(test)]
@@ -261,6 +273,31 @@ mod tests {
         for id in ["daily", " daily", "daily ", "　日报　"] {
             assert_eq!(permission_workflow_id(id).unwrap(), id);
         }
+    }
+
+    #[tokio::test]
+    async fn approval_preparation_uses_the_exact_current_definition() {
+        let dir = std::env::temp_dir().join(format!("volo-approval-{}", uuid::Uuid::new_v4()));
+        let workflow = serde_json::from_value(serde_json::json!({
+            "id":" job ", "name":"Test",
+            "steps":[{"type":"tool","id":"a","name":"clipboard_read"}]
+        }))
+        .unwrap();
+        workflows::save_workflow(&dir, &workflow).unwrap();
+        let prepare = |id: &'static str, capability: &'static str| {
+            let path = dir.clone();
+            blocking(move || prepare_approval(&path, id, capability, None))
+        };
+        assert!(prepare("job", "clipboard.read").await.is_err());
+        assert!(prepare(" job ", "notification.show").await.is_err());
+        assert!(prepare(" job ", "unknown").await.is_err());
+        assert_eq!(
+            prepare(" job ", " clipboard.read ").await.unwrap(),
+            ("clipboard.read".to_owned(), None)
+        );
+        workflows::delete_workflow(&dir, " job ").unwrap();
+        assert!(prepare(" job ", "clipboard.read").await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -352,11 +389,15 @@ mod tests {
 }
 
 #[tauri::command]
-pub fn automation_permission_preflight(
+pub async fn automation_permission_preflight(
     app: AppHandle,
     workflow_id: String,
 ) -> Result<preflight::AutomationPermissionPreflight> {
-    let workflow_id = permission_workflow_id(&workflow_id)?;
-    let workflow = crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
-    preflight::analyze(&app, &workflow)
+    // 预检也会解析本地资源路径，不能只把读取定义移出界面线程。
+    blocking(move || {
+        let workflow_id = permission_workflow_id(&workflow_id)?;
+        let workflow = crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
+        preflight::analyze(&app, &workflow)
+    })
+    .await
 }

@@ -56,7 +56,7 @@ fn llm_config_for(app: &AppHandle, workflow: &Workflow) -> Result<Option<LlmConf
 }
 
 async fn execute_and_record(
-    app: &AppHandle,
+    runs_dir: impl FnOnce() -> Result<PathBuf>,
     workflow: &Workflow,
     run_context: history::WorkflowRunContext,
     execution: impl Future<Output = Result<WorkflowExecution>>,
@@ -75,13 +75,17 @@ async fn execute_and_record(
         duration_ms,
     );
 
-    // Audit 属于旁路能力：不能因为磁盘/目录问题把已经完成的 Workflow 改判为失败。
-    let audit_result =
-        history::workflow_runs_dir(app).and_then(|dir| history::record_run(&dir, &record));
+    // 等待写入，保证返回后能立即查到成功保存的记录。磁盘、路径和
+    // 阻塞任务错误都不能把已执行的工作流改判为失败或触发重试。
+    let run_id = record.id.clone();
+    let audit_result = match runs_dir() {
+        Ok(dir) => workflow_io(move || history::record_run(&dir, &record)).await,
+        Err(error) => Err(error),
+    };
     if let Err(error) = audit_result {
         tracing::warn!(
             workflow_id = %workflow.id,
-            run_id = %record.id,
+            run_id = %run_id,
             "persist workflow run audit failed: {}",
             error
         );
@@ -90,7 +94,7 @@ async fn execute_and_record(
     Ok(execution)
 }
 
-/// Scheduler 按 id 读取最新保存的 Workflow definition。
+/// 同步读取最新保存的定义，只在阻塞任务中调用。
 pub(crate) fn load_saved_workflow(app: &AppHandle, workflow_id: &str) -> Result<Workflow> {
     storage::load_workflow(&storage::workflows_dir(app)?, workflow_id)
 }
@@ -198,7 +202,7 @@ pub async fn workflow_run(
         None => WorkflowToolRunner::new(&executor),
     };
     execute_and_record(
-        &app,
+        || history::workflow_runs_dir(&app),
         &workflow,
         history::WorkflowRunContext::manual(),
         execute_workflow(&workflow, input.unwrap_or(Value::Null), &runner),
@@ -240,7 +244,7 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
         None => WorkflowToolRunner::new(&executor),
     };
     execute_and_record(
-        &app,
+        || history::workflow_runs_dir(&app),
         workflow,
         run_context,
         execute_workflow_guarded(workflow, input.unwrap_or(Value::Null), &runner, should_stop),
@@ -318,6 +322,78 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(worker, caller);
+    }
+
+    #[test]
+    fn audit_waits_for_the_blocking_pool_without_changing_the_outcome() {
+        use crate::ai::workflow::WorkflowExecutionStatus::*;
+        use std::future::ready;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("volo-audit-{}", uuid::Uuid::new_v4()));
+        let workflow: Workflow = serde_json::from_value(serde_json::json!({
+            "id":"wf", "name":"Test", "steps":[{"id":"a","type":"tool","name":"fs_read"}]
+        }))
+        .unwrap();
+        let mut outcome = WorkflowExecution {
+            workflow_id: workflow.id.clone(),
+            status: Completed,
+            steps: vec![],
+            output: Some(serde_json::json!("private-output")),
+            error: None,
+        };
+        runtime.block_on(async {
+            // Occupy the only blocking slot. The first poll must yield, not
+            // write inline or return while a detached write is still pending.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (entered, blocked) = tokio::sync::oneshot::channel();
+            let hold = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(15)).unwrap();
+            });
+            blocked.await.unwrap();
+            let mut run = std::pin::pin!(execute_and_record(
+                || Ok(root.clone()),
+                &workflow,
+                history::WorkflowRunContext::automation("job", Utc::now(), Some(1)),
+                ready(Ok(outcome.clone())),
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("returned before the audit could run"),
+                _ = ready(()) => {}
+            }
+            assert!(!root.exists());
+            release.send(()).unwrap();
+            hold.await.unwrap();
+            assert_eq!(run.await.unwrap(), outcome);
+            let rows = history::list_runs(&root, None).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].retry_attempt, Some(1));
+            assert!(!serde_json::to_string(&rows)
+                .unwrap()
+                .contains("private-output"));
+
+            let file = root.join("not-a-directory");
+            std::fs::write(&file, "preserve").unwrap();
+            for status in [Completed, Stopped, Failed, Indeterminate] {
+                outcome.status = status;
+                let result = execute_and_record(
+                    || Ok(file.clone()),
+                    &workflow,
+                    history::WorkflowRunContext::manual(),
+                    ready(Ok(outcome.clone())),
+                )
+                .await
+                .unwrap();
+                assert_eq!(result, outcome);
+            }
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "preserve");
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
