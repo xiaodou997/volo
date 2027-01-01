@@ -364,8 +364,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn builtin_fs_read_preflight_distinguishes_missing_ready_and_runtime() {
+    #[tokio::test]
+    async fn builtin_fs_read_preflight_distinguishes_missing_ready_and_runtime() {
         let dir = std::env::temp_dir().join(format!("volo-preflight-fs-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("input.txt");
@@ -373,7 +373,11 @@ mod tests {
         let canonical = std::fs::canonicalize(&file).unwrap();
         let args = serde_json::json!({ "path": file.to_string_lossy() });
 
+        let resolved = ToolRegistry::execution_resource("fs_read", &args)
+            .await
+            .unwrap();
         let missing = analyze_builtin("workflow:demo", &[], "read", "fs_read", &args);
+        assert_eq!(missing.resource, resolved);
         assert_eq!(missing.status, PreflightStatus::Missing);
         assert_eq!(
             missing.resource.as_deref(),
