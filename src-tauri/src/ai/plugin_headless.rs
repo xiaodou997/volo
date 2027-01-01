@@ -35,6 +35,7 @@ use super::plugin_tools::lookup_tool;
 const HEADLESS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const HEADLESS_STACK_LIMIT: usize = 512 * 1024;
 const HEADLESS_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const PARTIAL_FAILURE: VoloError = VoloError::FailedAfterEffect("插件已提交部分操作，随后执行失败");
 
 const HEADLESS_SHIM: &str = r#"
 (function () {
@@ -426,7 +427,7 @@ impl HeadlessPluginHost {
                 let data = args.get("data").cloned().unwrap_or(Value::Null);
                 let db = self.app.state::<Database>();
                 let doc = db.put_for(&self.plugin_id, id, data)?;
-                serde_json::to_value(doc).map_err(|_| VoloError::FailedAfterEffect)
+                serde_json::to_value(doc).map_err(|_| PARTIAL_FAILURE)
             }
             "db.get" => {
                 self.authorize("db.read")?;
@@ -513,7 +514,7 @@ fn invoke_host(
         (Err(VoloError::OutcomeUnknown(message)), _) => {
             *effect.borrow_mut() = HostEffect::Unknown(message.clone());
         }
-        (Ok(_), Some(_)) | (Err(VoloError::FailedAfterEffect), _) => {
+        (Ok(_), Some(_)) | (Err(VoloError::FailedAfterEffect(_)), _) => {
             *effect.borrow_mut() = HostEffect::Confirmed;
         }
         // An ordinary rejection must not erase an earlier acknowledgement.
@@ -574,7 +575,7 @@ fn execute_source_sync(
         return Err(error);
     }
     match decode_envelope(envelope_result) {
-        Err(_) if matches!(*receipt, HostEffect::Confirmed) => Err(VoloError::FailedAfterEffect),
+        Err(_) if matches!(*receipt, HostEffect::Confirmed) => Err(PARTIAL_FAILURE),
         result => result,
     }
 }

@@ -151,14 +151,14 @@ async fn host_receipts_survive_later_errors_and_only_unknown_overrides_success()
         let source = format!("rubick.tool.onInvoke(async () => {{ {body} }});");
         let result = run_script(&source, 1).await;
         assert!(
-            matches!(result, Err(VoloError::FailedAfterEffect)),
+            matches!(result, Err(VoloError::FailedAfterEffect(_))),
             "{body}"
         );
     }
     let initialization = "rubick.notification.show('test'); throw Error('before register')";
     assert!(matches!(
         run_script(initialization, 1).await,
-        Err(VoloError::FailedAfterEffect)
+        Err(VoloError::FailedAfterEffect(_))
     ));
     let unknown = r#"rubick.tool.onInvoke(async () => {
         await rubick.db.put("k", 1);

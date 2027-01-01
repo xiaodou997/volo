@@ -286,7 +286,7 @@ pub(crate) async fn execute_workflow_guarded<F: Future<Output = Result<bool>>>(
             }
             Err(error) => {
                 let indeterminate = matches!(&error, VoloError::OutcomeUnknown(_));
-                let failed_after_effect = matches!(&error, VoloError::FailedAfterEffect);
+                let failed_after_effect = matches!(&error, VoloError::FailedAfterEffect(_));
                 let error = error.to_string();
                 steps.push(WorkflowStepExecution {
                     step_id: step.id().to_string(),
