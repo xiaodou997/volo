@@ -14,7 +14,7 @@ mod http;
 mod protocol;
 mod stdio;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,6 +45,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// LLM 工具名的 MCP 命名空间前缀
 pub const MCP_NAME_PREFIX: &str = "mcp__";
+
+// Setup and dispatch must agree, including tool names containing "__".
+fn tool_parts(name: &str) -> Option<(&str, &str)> {
+    let (server, tool) = name.strip_prefix(MCP_NAME_PREFIX)?.split_once("__")?;
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+}
 
 /// 统一两种 transport 的连接句柄（注册表与调用侧不感知差异）
 pub enum McpClient {
@@ -99,6 +105,26 @@ impl McpRegistry {
             connections: Mutex::new(HashMap::new()),
             stopping: watch::Sender::new(false),
         }
+    }
+
+    /// Workflows name their tools up front. Agent discovery still uses connect_all.
+    pub(super) async fn connect_for_tools<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+        configured: impl FnOnce() -> HashMap<String, McpServerConfig>,
+    ) {
+        let needed: HashSet<_> = names
+            .filter_map(tool_parts)
+            .map(|(server, _)| server)
+            .collect();
+        if needed.is_empty() {
+            return;
+        }
+        // Filter this run's snapshot, never the shared registry. Multiple raw
+        // names can share a prefix but advertise different tools after setup.
+        let mut servers = configured();
+        servers.retain(|name, config| config.enabled && needed.contains(sanitize(name).as_str()));
+        self.connect_all(&servers).await;
     }
 
     /// Share startup per server without holding the registry lock over I/O.
@@ -252,13 +278,7 @@ impl McpRegistry {
     /// 以 sanitize 后的名字反查原始 server / tool
     pub async fn call(&self, llm_name: &str, args: Value) -> Result<Value> {
         let not_found = || VoloError::NotFound(format!("mcp tool: {}", llm_name));
-        let rest = llm_name
-            .strip_prefix(MCP_NAME_PREFIX)
-            .ok_or_else(not_found)?;
-        let (san_server, san_tool) = rest.split_once("__").ok_or_else(not_found)?;
-        if san_server.is_empty() || san_tool.is_empty() {
-            return Err(not_found());
-        }
+        let (san_server, san_tool) = tool_parts(llm_name).ok_or_else(not_found)?;
 
         let (conn, orig_tool) = {
             let connections = self
