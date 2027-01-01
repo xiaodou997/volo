@@ -24,6 +24,7 @@ const status = ref('');
 const error = ref('');
 
 const principal = computed(() => workflowId.value ? `workflow:${workflowId.value}` : '');
+const listed = computed(() => props.workflows.some(item => item.id === workflowId.value));
 const resourceRequired = computed(() => {
   const value = capability.value.trim();
   return value === 'fs.read' || value === 'fs.write' || value === 'shell.open';
@@ -65,7 +66,7 @@ async function refreshGrants() {
 }
 
 async function requestAlwaysGrant() {
-  if (busy.value || !workflowId.value || !capability.value.trim()) return;
+  if (busy.value || !listed.value || !capability.value.trim()) return;
 
   status.value = '';
   error.value = '';
@@ -128,6 +129,9 @@ onMounted(refreshGrants);
       <div class="permission-row">
         <select v-model="workflowId" class="permission-input" :disabled="busy || !workflows.length">
           <option value="" disabled>选择 Workflow</option>
+          <option v-if="workflowId && !listed" disabled :value="workflowId">
+            {{ JSON.stringify(workflowId) }} · 不在可用列表中
+          </option>
           <option v-for="workflow in workflows" :key="workflow.id" :value="workflow.id">
             {{ workflow.name }} · {{ workflow.id }}
           </option>
@@ -159,7 +163,7 @@ onMounted(refreshGrants);
 
         <button
           class="grant-btn"
-          :disabled="busy || !workflowId || (resourceRequired && !resource.trim())"
+          :disabled="busy || !listed || (resourceRequired && !resource.trim())"
           @click="requestAlwaysGrant"
         >
           {{ busy ? '处理中…' : '申请 Always 授权' }}

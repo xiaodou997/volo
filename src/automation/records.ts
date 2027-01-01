@@ -3,8 +3,33 @@ import type { AutomationRecord, WorkflowAutomation } from './model';
 
 interface AutomationStore {
   list(): Promise<AutomationRecord[]>;
-  save(automation: WorkflowAutomation): Promise<AutomationRecord>;
+  save(automation: WorkflowAutomation, expected: WorkflowAutomation | null): Promise<AutomationRecord>;
   remove(id: string): Promise<void>;
+}
+
+export function canSaveAutomation(
+  listed: boolean,
+  draft: Pick<WorkflowAutomation, 'id' | 'workflowId' | 'enabled'>,
+  original: WorkflowAutomation | null,
+) {
+  return listed || (!draft.enabled && !!original &&
+    original.id === draft.id && original.workflowId === draft.workflowId);
+}
+
+function definition({ id, workflowId, enabled, trigger, retryPolicy }: AutomationRecord): WorkflowAutomation {
+  return { id, workflowId, enabled, trigger, ...(retryPolicy ? { retryPolicy } : {}) };
+}
+
+function matchesDraft(saved: AutomationRecord, draft: WorkflowAutomation) {
+  const a = saved.trigger;
+  const b = draft.trigger;
+  return saved.id === draft.id && saved.workflowId === draft.workflowId &&
+    saved.enabled === draft.enabled &&
+    saved.retryPolicy?.maxRetries === draft.retryPolicy?.maxRetries &&
+    saved.retryPolicy?.backoffMinutes === draft.retryPolicy?.backoffMinutes &&
+    (b.type === 'daily'
+      ? a?.type === 'daily' && a.hour === b.hour && a.minute === b.minute
+      : a?.type === 'interval' && a.everyMinutes === b.everyMinutes);
 }
 
 export function useAutomationRecords(
@@ -16,6 +41,12 @@ export function useAutomationRecords(
   const selectedRecord = computed(
     () => records.value.find((record) => record.id === selectedAutomationId.value) ?? null,
   );
+  // Refreshing the overview must never rebase an open draft on another
+  // editor's changes. Only explicit loads and acknowledged saves do that.
+  const original = shallowRef<WorkflowAutomation | null>(null);
+  function beginDraft(record: AutomationRecord | null) {
+    original.value = record && definition(record);
+  }
   const overviewError = ref('');
   const status = ref('');
   const busy = ref(false);
@@ -48,7 +79,12 @@ export function useAutomationRecords(
     status.value = '';
     try {
       const previousId = selectedAutomationId.value;
-      const saved = await store.save(automation);
+      const expected = original.value?.id === automation.id ? original.value : null;
+      const saved = await store.save(automation, expected);
+      if (!saved || !matchesDraft(saved, automation)) {
+        throw new Error('保存回执不匹配，请刷新并核对计划。');
+      }
+      beginDraft(saved);
       records.value = [...records.value.filter((item) => item.id !== saved.id), saved];
       selectedAutomationId.value = saved.id;
       status.value = previousId && previousId !== saved.id
@@ -69,6 +105,7 @@ export function useAutomationRecords(
       await store.remove(record.id);
       records.value = records.value.filter((item) => item.id !== record.id);
       selectedAutomationId.value = '';
+      beginDraft(null);
       resetDraft();
       status.value = `已删除 ${record.id}`;
       await readList();
@@ -79,6 +116,6 @@ export function useAutomationRecords(
 
   return {
     records, selectedAutomationId, selectedRecord, overviewError, status, busy,
-    refreshOverview, saveRecord, deleteRecord,
+    original, beginDraft, refreshOverview, saveRecord, deleteRecord,
   };
 }
