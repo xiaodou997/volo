@@ -1,24 +1,36 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from 'vue';
+import { onMounted, onScopeDispose, ref, shallowRef } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import AutomationPanel from './AutomationPanel.vue';
 import WorkflowPermissionPanel from './WorkflowPermissionPanel.vue';
+import { pendingWorkflowWrite } from '../workflow/library';
 import { toWorkflowOptions, type WorkflowDefinition, type WorkflowOption } from '../workflow/model';
 
 defineEmits<{ back: [] }>();
 
 const workflows = shallowRef<WorkflowOption[]>([]);
 const permissionRevision = ref(0);
+const workflowListState = ref<'loading' | 'ready' | 'failed'>('loading');
 
-onMounted(() => {
-  void invoke<WorkflowDefinition[]>('workflow_list')
-    .then((items) => {
-      workflows.value = toWorkflowOptions(items);
-    })
-    .catch((error) => {
-      console.warn('读取 Workflow 列表失败', error);
-    });
-});
+let disposed = false;
+onScopeDispose(() => { disposed = true; });
+
+async function loadWorkflows() {
+  workflowListState.value = 'loading';
+  const previous = pendingWorkflowWrite();
+  if (previous) await previous;
+  if (disposed) return;
+  try {
+    const items = await invoke<WorkflowDefinition[]>('workflow_list');
+    if (disposed) return;
+    workflows.value = toWorkflowOptions(items);
+    workflowListState.value = 'ready';
+  } catch {
+    if (!disposed) workflowListState.value = 'failed';
+  }
+}
+
+onMounted(loadWorkflows);
 </script>
 
 <template>
@@ -41,7 +53,9 @@ onMounted(() => {
     />
     <AutomationPanel
       :workflows="workflows"
+      :workflow-list-state="workflowListState"
       :permission-revision="permissionRevision"
+      @retry-workflows="loadWorkflows"
     />
   </div>
 </template>

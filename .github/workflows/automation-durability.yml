@@ -6,6 +6,7 @@ on:
       - '.github/workflows/automation-durability.yml'
       - 'src-tauri/src/ai/automation.rs'
       - 'src-tauri/src/ai/automation/**'
+      - 'src-tauri/src/ai/workflow/commands.rs'
       - 'src-tauri/src/ai/workflow/storage.rs'
       - 'src-tauri/Cargo.toml'
       - 'src-tauri/Cargo.lock'
@@ -16,6 +17,7 @@ on:
       - '.github/workflows/automation-durability.yml'
       - 'src-tauri/src/ai/automation.rs'
       - 'src-tauri/src/ai/automation/**'
+      - 'src-tauri/src/ai/workflow/commands.rs'
       - 'src-tauri/src/ai/workflow/storage.rs'
       - 'src-tauri/Cargo.toml'
       - 'src-tauri/Cargo.lock'
@@ -46,4 +48,4 @@ jobs:
       - run: pnpm build
       - name: Storage, dispatch, migration, and subprocess recovery fixtures
         working-directory: src-tauri
-        run: 'cargo test --locked --lib -- ai::automation:: ai::workflow::commands::storage::'
+        run: 'cargo test --locked --lib -- ai::automation:: ai::workflow::commands::storage:: ai::workflow::commands::tests::'

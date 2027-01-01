@@ -21,8 +21,11 @@ import type { WorkflowOption } from '../workflow/model';
 
 const props = defineProps<{
   workflows: WorkflowOption[];
+  workflowListState: 'loading' | 'ready' | 'failed';
   permissionRevision: number;
 }>();
+
+defineEmits<{ retryWorkflows: [] }>();
 
 const showJournal = ref(false);
 const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
@@ -488,7 +491,14 @@ onMounted(() => {
         未能更新概览：{{ overviewError }}
         <button class="ghost-btn" :disabled="busy" @click="refreshOverview">重新读取</button>
       </div>
-      <div v-if="!workflows.length" class="error-message">
+      <div v-if="workflowListState === 'loading'" class="status-message" role="status">
+        正在读取工作流列表…
+      </div>
+      <div v-else-if="workflowListState === 'failed'" class="error-message" role="alert">
+        未能读取工作流列表。
+        <button class="ghost-btn" @click="$emit('retryWorkflows')">重新读取工作流</button>
+      </div>
+      <div v-else-if="!workflows.length" class="error-message">
         请先保存至少一个 Workflow，再创建 Automation。
       </div>
     </section>
