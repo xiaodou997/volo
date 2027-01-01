@@ -15,6 +15,7 @@ import {
   type PermissionPreflightStatus,
 } from '../automation/model';
 import { useAutomationPreflight } from '../automation/preflight';
+import { useAutomationRecords } from '../automation/records';
 import AutomationJournal from './AutomationJournal.vue';
 import type { WorkflowOption } from '../workflow/model';
 
@@ -25,9 +26,14 @@ const props = defineProps<{
 
 const showJournal = ref(false);
 const journal = ref<InstanceType<typeof AutomationJournal> | null>(null);
-const overviewError = ref('');
-const records = shallowRef<AutomationRecord[]>([]);
-const selectedAutomationId = ref('');
+const {
+  records, selectedAutomationId, selectedRecord, overviewError, status, busy,
+  refreshOverview, saveRecord, deleteRecord,
+} = useAutomationRecords({
+  list: () => invoke<AutomationRecord[]>('automation_list'),
+  save: (automation) => invoke<AutomationRecord>('automation_save', { automation }),
+  remove: (automationId) => invoke<void>('automation_delete', { automationId }),
+}, errorText);
 const id = ref('');
 const workflowId = ref('');
 const triggerType = ref<'interval' | 'daily'>('interval');
@@ -37,8 +43,7 @@ const retryEnabled = ref(false);
 const maxRetries = ref(2);
 const backoffMinutes = ref(1);
 const enabled = ref(true);
-const busy = ref(false);
-const status = ref('');
+const refreshed = ref(false);
 const error = ref('');
 const { preflight, preflightBusy, preflightError, refreshPreflight } = useAutomationPreflight(
   workflowId,
@@ -101,10 +106,6 @@ async function openNotifySettings() {
   }
 }
 
-const selectedRecord = computed(
-  () => records.value.find((record) => record.id === selectedAutomationId.value) ?? null,
-);
-
 const savedWorkflowName = computed(() => {
   const savedId = selectedRecord.value?.workflowId;
   return props.workflows.find((item) => item.id === savedId)?.name || savedId || '未选择';
@@ -145,30 +146,12 @@ const preflightSummary = computed(() => {
   return '全部权限就绪';
 });
 
-// A list read must never reload the draft, even if its saved record changed.
-async function refreshAutomations() {
-  const items = await invoke<AutomationRecord[]>('automation_list');
-  overviewError.value = '';
-  records.value = items;
-  if (!selectedRecord.value) selectedAutomationId.value = '';
-}
-
 function toggleJournal() {
   if (busy.value || journal.value?.cancelling) return;
   showJournal.value = !showJournal.value;
-  if (!showJournal.value) void refreshOverview();
-}
-
-async function refreshOverview() {
-  if (busy.value) return;
-  busy.value = true;
-  try {
-    await refreshAutomations();
-  } catch (value) {
-    overviewError.value = errorText(value) || '读取调度状态失败';
-    status.value = '';
-  } finally {
-    busy.value = false;
+  if (!showJournal.value) {
+    refreshed.value = false;
+    void refreshOverview();
   }
 }
 
@@ -203,6 +186,7 @@ function newAutomation() {
   maxRetries.value = 2;
   backoffMinutes.value = 1;
   enabled.value = true;
+  refreshed.value = false;
   status.value = '';
   error.value = '';
 }
@@ -210,6 +194,7 @@ function newAutomation() {
 async function saveAutomation() {
   if (busy.value) return;
 
+  refreshed.value = false;
   status.value = '';
   error.value = '';
   try {
@@ -235,22 +220,9 @@ async function saveAutomation() {
           enabled.value,
           retryPolicy,
         );
-    const previousId = selectedAutomationId.value;
-    busy.value = true;
-    const saved = await invoke<AutomationRecord>('automation_save', { automation });
-    await refreshAutomations();
-    if (records.value.some((item) => item.id === saved.id)) {
-      selectedAutomationId.value = saved.id;
-      loadSelectedAutomation();
-    }
-    status.value =
-      previousId && previousId !== saved.id
-        ? `已另存为 ${saved.id}`
-        : `已保存 ${saved.id}`;
+    await saveRecord(automation);
   } catch (value) {
     error.value = errorText(value);
-  } finally {
-    busy.value = false;
   }
 }
 
@@ -259,29 +231,25 @@ async function deleteAutomation() {
   if (busy.value || !record) return;
   if (!window.confirm(`删除 Automation「${record.id}」？`)) return;
 
+  refreshed.value = false;
   status.value = '';
   error.value = '';
   try {
-    busy.value = true;
-    await invoke('automation_delete', { automationId: record.id });
-    newAutomation();
-    await refreshAutomations();
-    status.value = `已删除 ${record.id}`;
+    await deleteRecord(newAutomation);
   } catch (value) {
     error.value = errorText(value);
-  } finally {
-    busy.value = false;
   }
 }
 
 async function manualRefresh() {
   if (busy.value) return;
+  refreshed.value = false;
   status.value = '';
   error.value = '';
   // The permission card reports its own result and may still be checking.
   refreshPreflight();
   await refreshOverview();
-  if (!overviewError.value) status.value = '已刷新调度状态';
+  refreshed.value = !overviewError.value;
 }
 
 watch(
@@ -513,10 +481,12 @@ onMounted(() => {
         {{ busy ? '处理中…' : '保存 Automation' }}
       </button>
 
-      <div v-if="status" class="status-message">{{ status }}</div>
+      <div v-if="status" class="status-message" role="status">{{ status }}</div>
+      <div v-else-if="refreshed" class="status-message" role="status">已刷新调度状态</div>
       <div v-if="error" class="error-message">{{ error }}</div>
       <div v-if="overviewError && showJournal" class="error-message" role="alert">
         未能更新概览：{{ overviewError }}
+        <button class="ghost-btn" :disabled="busy" @click="refreshOverview">重新读取</button>
       </div>
       <div v-if="!workflows.length" class="error-message">
         请先保存至少一个 Workflow，再创建 Automation。
