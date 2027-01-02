@@ -125,6 +125,30 @@ test('next-run formatting handles empty and invalid timestamps', () => {
   assert.notEqual(formatAutomationNextRun('2026-09-17T12:00:00.000Z'), '2026-09-17T12:00:00.000Z');
 });
 
+test('a repeated wall time keeps the offset of each instant across views', () => {
+  const previous = process.env.TZ;
+  try {
+    for (const [zone, first, second, before, after] of [
+      ['America/Los_Angeles', '2027-11-07T08:30:00Z', '2027-11-07T09:30:00Z', '−07:00', '−08:00'],
+      ['Australia/Lord_Howe', '2027-04-03T14:30:00Z', '2027-04-03T15:00:00Z', '+11:00', '+10:30'],
+    ]) {
+      process.env.TZ = zone;
+      for (const [instant, offset] of [[first, before], [second, after]]) {
+        const label = formatAutomationNextRun(instant);
+        assert.ok(label.endsWith(' UTC' + offset), label);
+        assert.ok(formatAttemptTime(instant).endsWith('01:30:00 UTC' + offset));
+        assert.ok(automationRetryLabel({ retryState: { attempt: 1, retryAt: instant } }).endsWith(label));
+      }
+    }
+    process.env.TZ = 'Asia/Kathmandu';
+    assert.ok(formatAttemptTime('2026-12-31T18:15:00Z').endsWith('00:00:00 UTC+05:45'));
+    process.env.TZ = 'UTC';
+    assert.ok(formatAttemptTime('2026-12-31T23:59:59Z').endsWith('23:59:59 UTC+00:00'));
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
 
 test('attempt state distinguishes a missing outcome from a failure or queued work', () => {
   assert.deepEqual(

@@ -566,7 +566,7 @@ onMounted(() => {
           <dl class="scheduler-meta">
             <div>
               <dt>工作流</dt>
-              <dd>{{ savedWorkflowName }}</dd>
+              <dd class="workflow-name">{{ savedWorkflowName }}</dd>
             </div>
             <div>
               <dt>运行规则</dt>
@@ -1078,18 +1078,19 @@ onMounted(() => {
   display: grid;
   gap: 7px;
   margin: 10px 0 0;
+  font-size: 10px;
 }
 
 .scheduler-meta > div {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
+  grid-template-columns: 4.5em minmax(0, 1fr);
+  align-items: baseline;
   gap: 8px;
 }
 
 .scheduler-meta dt,
 .scheduler-meta dd {
   margin: 0;
-  font-size: 10px;
 }
 
 .scheduler-meta dt {
@@ -1097,10 +1098,9 @@ onMounted(() => {
 }
 
 .scheduler-meta dd {
-  overflow: hidden;
   color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .scheduler-empty {
@@ -1178,9 +1178,13 @@ onMounted(() => {
 
 .automation-card-meta {
   margin-top: 5px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  overflow-wrap: anywhere;
 }
 
-.automation-card-meta span {
+.scheduler-meta .workflow-name,
+.automation-card-meta span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
