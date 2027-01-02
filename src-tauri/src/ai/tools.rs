@@ -54,6 +54,12 @@ async fn read_approved_text(path: String) -> Result<String> {
     .await
 }
 
+// Match the approved frontmatter name, not the folder name. Unlike
+// fs_read, an instruction body must reach the next step in full.
+async fn read_approved_skill(dir: std::path::PathBuf, name: String) -> Result<String> {
+    file_io(move || crate::ai::skill::load_skill_body(&dir, &name)).await
+}
+
 /// 工具执行时的交互模式。
 ///
 /// Foreground 保持现有审批弹窗语义；Background 永不发审批事件，
@@ -339,13 +345,10 @@ impl ToolRegistry {
                 Ok(Value::String("已写入剪贴板".to_string()))
             }
             "skill_load" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = resource_owned
                     .ok_or_else(|| VoloError::Other("skill_load 缺少必填参数 name".to_string()))?;
-                let body =
-                    crate::ai::skill::load_skill_body(&crate::ai::skill::skills_dir(app)?, name)?;
-                Ok(Value::String(body))
+                let dir = crate::ai::skill::skills_dir(app)?;
+                read_approved_skill(dir, name).await.map(Value::String)
             }
             _ => unreachable!("capability_of 已过滤未知工具"),
         }
@@ -482,6 +485,42 @@ mod tests {
 
         let clipboard_write = specs.iter().find(|s| s.name == "clipboard_write").unwrap();
         assert_eq!(clipboard_write.parameters["required"], json!(["text"]));
+    }
+
+    #[tokio::test]
+    async fn skill_load_uses_the_exact_resource_and_preserves_full_instructions() {
+        let dir = std::env::temp_dir().join(format!("volo-load-{}", uuid::Uuid::new_v4()));
+        let folder = dir.join("different-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let body = format!("{}\n最后一步。\n", "正文🙂".repeat(8000));
+        let path = folder.join("SKILL.md");
+        std::fs::write(&path, format!("---\nname: 周报\n---\n\n{body}")).unwrap();
+        let args = json!({"name": "周报"});
+        let name = ToolRegistry::execution_resource("skill_load", &args)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "周报");
+        assert_eq!(
+            ToolRegistry::capability_of("skill_load"),
+            Some("skill.read")
+        );
+        assert_eq!(
+            read_approved_skill(dir.clone(), name.clone())
+                .await
+                .unwrap(),
+            body
+        );
+        std::fs::write(path, "---\nname: 周报\n---\nupdated").unwrap();
+        assert_eq!(
+            read_approved_skill(dir.clone(), name).await.unwrap(),
+            "updated"
+        );
+        assert!(matches!(
+            read_approved_skill(dir.clone(), "different-folder".into()).await,
+            Err(VoloError::NotFound(_))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
