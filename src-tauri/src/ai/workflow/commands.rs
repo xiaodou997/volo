@@ -111,39 +111,51 @@ async fn workflow_io<T: Send + 'static>(
 
 /// 列出已持久化的 Workflow 定义。
 #[tauri::command]
-pub async fn workflow_list(app: AppHandle) -> Result<Vec<Workflow>> {
+pub async fn workflow_list(app: AppHandle) -> Result<Vec<storage::EditorRecord>> {
     let dir = storage::workflows_dir(&app)?;
-    workflow_io(move || storage::list_workflows(&dir)).await
+    workflow_io(move || storage::list_for_editor(&dir)).await
 }
 
-async fn save_definition(dir: PathBuf, workflow: Workflow) -> Result<Workflow> {
-    workflow_io(move || {
-        storage::save_workflow(&dir, &workflow)?;
-        // Return the validated, serde-normalized definition actually written.
-        // This is a write acknowledgement, not a second read of the directory.
-        Ok(workflow)
-    })
-    .await
+async fn save_definition(
+    dir: PathBuf,
+    workflow: Workflow,
+    expected_revision: Option<String>,
+) -> Result<storage::EditorRecord> {
+    workflow_io(move || storage::save_if_current(&dir, workflow, expected_revision.as_deref()))
+        .await
 }
 
-/// 保存或覆盖一个 Workflow 定义。
+/// 新建及另存只接受未占用的编号；更新必须提供加载时拿到的版本。
 #[tauri::command]
-pub async fn workflow_save(app: AppHandle, workflow: Workflow) -> Result<Workflow> {
-    save_definition(storage::workflows_dir(&app)?, workflow).await
+pub async fn workflow_save(
+    app: AppHandle,
+    workflow: Workflow,
+    expected_revision: Option<String>,
+) -> Result<storage::EditorRecord> {
+    save_definition(storage::workflows_dir(&app)?, workflow, expected_revision).await
 }
 
-async fn delete_definition(dir: PathBuf, id: String) -> Result<String> {
+async fn delete_definition(dir: PathBuf, id: String, expected_revision: String) -> Result<String> {
     workflow_io(move || {
-        storage::delete_workflow(&dir, &id)?;
+        storage::delete_if_current(&dir, &id, &expected_revision)?;
         Ok(id)
     })
     .await
 }
 
-/// 删除一个已持久化的 Workflow 定义，返回已删除的确切编号。
+/// 删除确认时所指的确切版本，而不是该编号下的任意工作流。
 #[tauri::command]
-pub async fn workflow_delete(app: AppHandle, workflow_id: String) -> Result<String> {
-    delete_definition(storage::workflows_dir(&app)?, workflow_id).await
+pub async fn workflow_delete(
+    app: AppHandle,
+    workflow_id: String,
+    expected_revision: String,
+) -> Result<String> {
+    delete_definition(
+        storage::workflows_dir(&app)?,
+        workflow_id,
+        expected_revision,
+    )
+    .await
 }
 
 /// 列出最近的 Workflow 执行审计记录；workflow_id 为空时返回所有 Workflow。
@@ -293,25 +305,44 @@ mod tests {
             "id": " A ", "name": "Daily", "editorOnly": true,
             "steps": [{"id": "read", "type": "tool", "name": "clipboard_read"}]
         });
-        let saved = save_definition(dir.clone(), serde_json::from_value(draft).unwrap())
+        let saved = save_definition(dir.clone(), serde_json::from_value(draft).unwrap(), None)
             .await
             .unwrap();
-        assert_eq!(saved, storage::load_workflow(&dir, " A ").unwrap());
+        assert_eq!(saved.workflow, storage::load_workflow(&dir, " A ").unwrap());
         let payload = serde_json::to_value(&saved).unwrap();
         assert!(payload.get("editorOnly").is_none());
         assert_eq!(payload["steps"][0]["args"], serde_json::json!({}));
 
-        let mut invalid = saved.clone();
+        let mut invalid = saved.workflow.clone();
         invalid.steps.clear();
-        assert!(save_definition(dir.clone(), invalid).await.is_err());
-        assert!(delete_definition(dir.clone(), "A".into()).await.is_err());
-        assert_eq!(storage::list_workflows(&dir).unwrap(), vec![saved]);
+        assert!(
+            save_definition(dir.clone(), invalid, Some(saved.revision.clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_definition(dir.clone(), "A".into(), saved.revision.clone())
+                .await
+                .is_err()
+        );
         assert_eq!(
-            delete_definition(dir.clone(), " A ".into()).await.unwrap(),
+            serde_json::to_value(storage::list_for_editor(&dir).unwrap()).unwrap(),
+            serde_json::json!([payload])
+        );
+        assert!(payload.get("_voloWriteId").is_none());
+        assert_eq!(payload["revision"], saved.revision);
+        assert_eq!(
+            delete_definition(dir.clone(), " A ".into(), saved.revision.clone())
+                .await
+                .unwrap(),
             " A "
         );
-        assert!(storage::list_workflows(&dir).unwrap().is_empty());
-        assert!(delete_definition(dir.clone(), " A ".into()).await.is_err());
+        assert!(storage::list_for_editor(&dir).unwrap().is_empty());
+        assert!(
+            delete_definition(dir.clone(), " A ".into(), saved.revision.clone())
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

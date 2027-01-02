@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 use crate::error::{Result, VoloError};
@@ -59,7 +61,25 @@ fn legacy_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{}.json", URL_SAFE_NO_PAD.encode(id.as_bytes())))
 }
 
-fn read_definition(path: &Path) -> Result<Option<Workflow>> {
+/// The renderer never chooses the revision stored on disk. Compare the
+/// exact bytes (including edits outside Volo) from the same read we parse.
+#[derive(Debug, Serialize)]
+pub struct EditorRecord {
+    #[serde(flatten)]
+    pub workflow: Workflow,
+    pub revision: String,
+}
+
+struct Snapshot {
+    workflow: Workflow,
+    bytes: Vec<u8>,
+}
+
+fn revision(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_definition(path: &Path) -> Result<Option<Snapshot>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -68,19 +88,23 @@ fn read_definition(path: &Path) -> Result<Option<Workflow>> {
         }
         Ok(_) => {}
     }
-    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    let bytes = fs::read(path)?;
+    Ok(Some(Snapshot {
+        workflow: serde_json::from_slice(&bytes)?,
+        bytes,
+    }))
 }
 
 // 旧路径在不区分大小写的卷上可能命中别的编号。能确认是这种情况时，
 // 视作该编号在旧格式下不存在；其他编号不符的文件留待人工核对。
-fn read_for_id(dir: &Path, path: &Path, id: &str) -> Result<Option<Workflow>> {
+fn read_for_id(dir: &Path, path: &Path, id: &str) -> Result<Option<Snapshot>> {
     let Some(record) = read_definition(path)? else {
         return Ok(None);
     };
-    if record.id == id {
+    if record.workflow.id == id {
         return Ok(Some(record));
     }
-    if legacy_path(dir, &record.id)
+    if legacy_path(dir, &record.workflow.id)
         .as_os_str()
         .eq_ignore_ascii_case(path.as_os_str())
     {
@@ -90,7 +114,7 @@ fn read_for_id(dir: &Path, path: &Path, id: &str) -> Result<Option<Workflow>> {
 }
 
 /// 只为新编号生成新格式文件。旧定义就地更新，不在读取时迁移。
-fn resolve(dir: &Path, id: &str) -> Result<(PathBuf, Option<Workflow>)> {
+fn resolve(dir: &Path, id: &str) -> Result<(PathBuf, Option<Snapshot>)> {
     let path = workflow_path(dir, id)?;
     let legacy = legacy_path(dir, id);
     let current = read_for_id(dir, &path, id);
@@ -107,12 +131,6 @@ fn resolve(dir: &Path, id: &str) -> Result<(PathBuf, Option<Workflow>)> {
         (Ok(None), Ok(None)) => Ok((path, None)),
         (Err(error), _) | (_, Err(error)) => Err(error),
     }
-}
-
-fn existing(dir: &Path, id: &str) -> Result<(PathBuf, Workflow)> {
-    let (path, record) = resolve(dir, id)?;
-    let workflow = record.ok_or_else(|| VoloError::NotFound(format!("workflow: {id}")))?;
-    Ok((path, workflow))
 }
 
 #[cfg(unix)]
@@ -161,19 +179,76 @@ fn write_workflow_file(
     Ok(())
 }
 
-pub fn save_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
-    validate_workflow(workflow)?;
+// Never lock the JSON inode: the atomic replacement changes it. All Volo
+// writers use this same stable file across processes and both name formats.
+// Readers (including the scheduler) need no lock. Never unlink a live lock.
+fn writer_lock(dir: &Path) -> Result<fs::File> {
     fs::create_dir_all(dir)?;
     harden_dir(dir)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".writer.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
 
-    let (path, _) = resolve(dir, &workflow.id)?;
-    let content = serde_json::to_vec_pretty(workflow)?;
-    write_workflow_file(&path, &content, |from, to| fs::rename(from, to))
+fn target(dir: &Path, id: &str, expected: Option<&str>) -> Result<PathBuf> {
+    let (path, current) = resolve(dir, id)?;
+    match (expected, current) {
+        (None, None) => Ok(path),
+        (None, Some(_)) => Err(VoloError::Other(
+            "该工作流编号已存在。请改用新编号，或先加载已有版本再编辑。".into(),
+        )),
+        (Some(key), Some(snapshot)) if key == revision(&snapshot.bytes) => Ok(path),
+        _ => Err(VoloError::Other(
+            "工作流已变更或删除，未写入。请刷新列表后重新选择，或改用新编号另存。".into(),
+        )),
+    }
+}
+
+/// No expected revision means create only. A fresh write ID distinguishes
+/// identical replacements (including delete/recreate) without a sidecar.
+/// It is ignored by Workflow deserialization and never affects execution.
+pub(super) fn save_if_current(
+    dir: &Path,
+    workflow: Workflow,
+    expected: Option<&str>,
+) -> Result<EditorRecord> {
+    #[derive(Serialize)]
+    struct Stored<'a> {
+        #[serde(flatten)]
+        workflow: &'a Workflow,
+        #[serde(rename = "_voloWriteId")]
+        write_id: uuid::Uuid,
+    }
+
+    validate_workflow(&workflow)?;
+    let content = serde_json::to_vec_pretty(&Stored {
+        workflow: &workflow,
+        write_id: uuid::Uuid::new_v4(),
+    })?;
+    let revision = revision(&content);
+    let _guard = writer_lock(dir)?;
+    let path = target(dir, &workflow.id, expected)?;
+    write_workflow_file(&path, &content, |from, to| fs::rename(from, to))?;
+    Ok(EditorRecord { workflow, revision })
+}
+
+pub(super) fn delete_if_current(dir: &Path, id: &str, expected: &str) -> Result<()> {
+    let _guard = writer_lock(dir)?;
+    fs::remove_file(target(dir, id, Some(expected))?)?;
+    Ok(())
 }
 
 /// 按 id 读取单个已保存 Workflow，并重新执行结构校验。
 pub fn load_workflow(dir: &Path, workflow_id: &str) -> Result<Workflow> {
-    let (_, workflow) = existing(dir, workflow_id)?;
+    let (_, snapshot) = resolve(dir, workflow_id)?;
+    let workflow = snapshot
+        .ok_or_else(|| VoloError::NotFound(format!("workflow: {workflow_id}")))?
+        .workflow;
     validate_workflow(&workflow)?;
     Ok(workflow)
 }
@@ -181,7 +256,7 @@ pub fn load_workflow(dir: &Path, workflow_id: &str) -> Result<Workflow> {
 /// 列出所有可读取的 Workflow。
 ///
 /// 只列出可按编号定位的定义。单个损坏、错放或重复的文件不影响其余工作流。
-pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
+pub(super) fn list_for_editor(dir: &Path) -> Result<Vec<EditorRecord>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -194,7 +269,7 @@ pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
             continue;
         }
 
-        let workflow = match read_definition(&path) {
+        let Snapshot { workflow, bytes } = match read_definition(&path) {
             Ok(Some(workflow)) => workflow,
             Ok(None) => continue,
             Err(error) => {
@@ -212,7 +287,10 @@ pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
         // 不依赖目录遍历顺序。重复编号不提供给编辑器或调度器选择。
         match unique.entry(workflow.id.clone()) {
             Entry::Vacant(entry) => {
-                entry.insert(Some(workflow));
+                entry.insert(Some(EditorRecord {
+                    revision: revision(&bytes),
+                    workflow,
+                }));
             }
             Entry::Occupied(mut entry) => {
                 tracing::warn!(path = %path.display(), "conflicting workflow definitions; both files preserved");
@@ -224,8 +302,8 @@ pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
     let mut workflows: Vec<_> = unique
         .into_values()
         .flatten()
-        .filter(|workflow| {
-            if let Err(error) = validate_workflow(workflow) {
+        .filter(|record| {
+            if let Err(error) = validate_workflow(&record.workflow) {
                 tracing::warn!("skip invalid workflow: {}", error);
                 return false;
             }
@@ -233,6 +311,7 @@ pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
         })
         .collect();
     workflows.sort_by(|a, b| {
+        let (a, b) = (&a.workflow, &b.workflow);
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
@@ -241,16 +320,39 @@ pub fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
     Ok(workflows)
 }
 
-pub fn delete_workflow(dir: &Path, workflow_id: &str) -> Result<()> {
-    let (path, _) = existing(dir, workflow_id)?;
-    fs::remove_file(path)?;
-    Ok(())
+// Fixtures without an editor still exercise the checked writer.
+#[cfg(test)]
+pub fn save_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
+    let (_, current) = resolve(dir, &workflow.id)?;
+    let key = current.map(|s| revision(&s.bytes));
+    save_if_current(dir, workflow.clone(), key.as_deref()).map(|_| ())
+}
+
+#[cfg(test)]
+pub fn delete_workflow(dir: &Path, id: &str) -> Result<()> {
+    let (_, current) = resolve(dir, id)?;
+    let key = current.map(|s| revision(&s.bytes)).unwrap_or_default();
+    delete_if_current(dir, id, &key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn list_workflows(dir: &Path) -> Result<Vec<Workflow>> {
+        Ok(list_for_editor(dir)?
+            .into_iter()
+            .map(|r| r.workflow)
+            .collect())
+    }
+
+    fn entries_except_lock(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != ".writer.lock")
+            .count()
+    }
 
     fn test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -270,6 +372,92 @@ mod tests {
                 name: "clipboard_read".to_string(),
                 args: json!({}),
             }],
+        }
+    }
+
+    #[test]
+    fn editor_checks_exact_file_and_never_revives_an_old_revision() {
+        for legacy in [true, false] {
+            let dir = test_dir();
+            let w = workflow(" job ", "Daily");
+            let path = if legacy {
+                legacy_path(&dir, &w.id)
+            } else {
+                workflow_path(&dir, &w.id).unwrap()
+            };
+            // Listing older files supplies an editor revision without migration.
+            let original = serde_json::to_vec(&w).unwrap();
+            fs::write(&path, &original).unwrap();
+            let list = || list_for_editor(&dir).unwrap().pop().unwrap();
+            let first = list().revision;
+            assert_eq!(first, list().revision);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(save_if_current(&dir, w.clone(), None).is_err());
+
+            // Even an out-of-band change to whitespace invalidates this read.
+            let mut external = original;
+            external.push(b' ');
+            fs::write(&path, &external).unwrap();
+            assert!(save_if_current(&dir, w.clone(), Some(&first)).is_err());
+            assert!(delete_if_current(&dir, &w.id, &first).is_err());
+            assert_eq!(fs::read(&path).unwrap(), external);
+
+            let old = list().revision;
+            let saved = save_if_current(&dir, w.clone(), Some(&old)).unwrap();
+            assert_ne!(saved.revision, old);
+            assert_eq!(list().revision, saved.revision);
+            assert_eq!(load_workflow(&dir, &w.id).unwrap(), w);
+            assert!(path.is_file());
+            assert!(delete_if_current(&dir, &w.id, &old).is_err());
+            delete_if_current(&dir, &w.id, &saved.revision).unwrap();
+            assert!(save_if_current(&dir, w.clone(), Some(&saved.revision)).is_err());
+            assert!(list_for_editor(&dir).unwrap().is_empty());
+            let recreated = save_if_current(&dir, w.clone(), None).unwrap();
+            assert_ne!(saved.revision, recreated.revision);
+            assert!(delete_if_current(&dir, &w.id, &saved.revision).is_err());
+            assert!(
+                save_if_current(&dir, workflow(&w.id, "Wrong"), Some(&saved.revision)).is_err()
+            );
+            assert_eq!(list().revision, recreated.revision);
+            assert_eq!(load_workflow(&dir, &w.id).unwrap(), w);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn competing_editors_get_one_winner_for_create_update_and_delete() {
+        for op in ["create", "update", "delete"] {
+            let dir = test_dir();
+            let base = (op != "create").then(|| {
+                save_if_current(&dir, workflow("job", "initial"), None)
+                    .unwrap()
+                    .revision
+            });
+            let barrier = std::sync::Barrier::new(2);
+            let save = |name| {
+                barrier.wait();
+                save_if_current(&dir, workflow("job", name), base.as_deref()).is_ok()
+            };
+            let (a, b) = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| save("first"));
+                let other = if op == "delete" {
+                    barrier.wait();
+                    delete_if_current(&dir, "job", base.as_deref().unwrap()).is_ok()
+                } else {
+                    save("second")
+                };
+                (writer.join().unwrap(), other)
+            });
+            assert_ne!(a, b, "{op}");
+            if op == "delete" && b {
+                assert!(list_for_editor(&dir).unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    load_workflow(&dir, "job").unwrap().name,
+                    if a { "first" } else { "second" }
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -331,7 +519,7 @@ mod tests {
             matches!(result, Err(VoloError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
         );
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(entries_except_lock(&dir), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -346,7 +534,7 @@ mod tests {
         let result = write_workflow_file(&path, b"test", |from, to| fs::rename(from, to));
         assert!(matches!(result, Err(VoloError::Io(_))));
         assert!(path.is_dir());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(entries_except_lock(&dir), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -417,7 +605,7 @@ mod tests {
             assert_eq!(load_workflow(&dir, &a.id).unwrap(), a);
             assert!(load_workflow(&dir, &b.id).is_err());
             delete_workflow(&dir, &a.id).unwrap();
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            assert_eq!(entries_except_lock(&dir), 0);
             fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -562,7 +750,7 @@ mod tests {
                     load_workflow(&dir, &id),
                     Err(VoloError::NotFound(_))
                 ));
-                assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+                assert_eq!(entries_except_lock(&dir), 0);
                 fs::remove_dir_all(dir).unwrap();
             }
         }
