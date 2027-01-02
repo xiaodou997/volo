@@ -458,7 +458,7 @@ onMounted(() => {
           type="time"
           :disabled="busy"
         />
-        <span class="field-hint">使用当前系统本地时区；nextRunAt 仍以 UTC 持久化。</span>
+        <span class="field-hint">跟随设备时区。切换时区后，刷新概览可查看新的计划时间。</span>
       </label>
 
       <div class="retry-block">
@@ -565,33 +565,33 @@ onMounted(() => {
           </div>
           <dl class="scheduler-meta">
             <div>
-              <dt>Workflow</dt>
+              <dt>工作流</dt>
               <dd>{{ savedWorkflowName }}</dd>
             </div>
             <div>
-              <dt>Cadence</dt>
+              <dt>运行规则</dt>
               <dd>{{ automationTriggerLabel(selectedRecord) }}</dd>
             </div>
             <div>
-              <dt>Next run</dt>
+              <dt>下次计划</dt>
               <dd>{{ selectedRecord.enabled ? formatAutomationNextRun(selectedRecord.nextRunAt) : '已停用' }}</dd>
             </div>
             <div>
-              <dt>Retry</dt>
+              <dt>重试</dt>
               <dd>{{ automationRetryLabel(selectedRecord) }}</dd>
             </div>
           </dl>
         </article>
 
         <div v-else class="scheduler-empty">
-          选择一个已保存 Automation，可以查看当前 nextRunAt。Scheduler 每 15 秒检查一次到期任务。
+          选择已保存的计划，查看下次运行时间。系统每 15 秒检查一次到期任务。
         </div>
 
         <div class="policy-card">
           <strong>后台执行规则</strong>
           <ul>
-            <li>错过的 interval / daily 周期不补跑，只执行恢复后的一个到期周期。</li>
-            <li>Daily 使用当前系统本地时区；遇到 DST 跳时会顺延到第一个有效分钟。</li>
+            <li>错过多次计划时，恢复后只补一次。已排队的任务保留原计划时间。</li>
+            <li>每日计划跟随设备时区，夏令时跳过的时间顺延至首个有效分钟。旧版计划首次仍按原定时刻运行。</li>
             <li>Medium / High / Critical 能力必须提前授予 Workflow <code>Always</code> 权限。</li>
             <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
             <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>

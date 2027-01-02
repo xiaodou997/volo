@@ -58,6 +58,47 @@ are controlled regression fixtures, not reported production incidents.
   Work admitted before the deadline can finish; the next occurrence
   cannot overlap it. Interrupted running retries become indeterminate.
 
+### Daily schedules follow the device's local time
+
+A daily 09:30 is a clock reading, not a 24-hour interval. On `e19349a`,
+saving it in Tokyo and reopening in Shanghai before either deadline led
+to a first run at 08:30. Going the other way ran at 10:30. The wrong UTC
+cutoff also allowed expired retries or rejected still-valid ones.
+
+- Only the **next unstaged daily slot** follows a zone change. Its optional
+  `dailySlot` in the existing record stores the earliest eligible calendar
+  date and an exclusive UTC lower bound (epoch milliseconds) fixed at
+  creation or advancement. The UTC `nextRunAt` on disk is a projection at
+  last write. On read, resolve the slot in the device zone, not from the
+  current instant. Refresh the overview to see it. This applies to scans,
+  worker admission before a scan, retry creation, and unchanged saves.
+  No new service, wake timer, index or SQLite schema version is required.
+- Tokyo Jan 2 09:30 is 00:30 UTC. Switch to Shanghai at 00:10 UTC:
+  the first run belongs at 01:30 UTC. Switch at 00:40 UTC **after** the
+  Tokyo run was staged: keep its identity and aim for Jan 3 01:30 UTC,
+  not another Jan 2 run. If sleep spans several deadlines the existing
+  one-catch-up rule still applies. The date floor never moves back during
+  travel, and a date-line change cannot reuse the same scheduled instant.
+- Repeated local times choose the first instant strictly after the fixed
+  bound. For a gap, try the next valid minute within three hours on that
+  day. Skip a date with no such minute. Projection uses the time zone
+  reported by the OS/runtime; it does not detect travel independently.
+- Existing journal IDs, planned instants, retry backoff and workflow
+  bindings do not move. A pending retry still expires at the next regular
+  deadline, now evaluated in the correct zone. Intervals stay UTC-based.
+- Legacy daily records with no slot retain their first UTC deadline. Its
+  original zone and lower bound cannot be recovered reliably. The next
+  advance or a newly enabled schedule sets both bounds. Older clients
+  ignore the bounds and can drop them on write; stop them before upgrade.
+  Do not switch writers between versions during travel.
+
+Run `cargo test --locked --lib ai::automation::storage::tests::daily` in
+`src-tauri`. Tests use fixed offsets and temporary SQLite stores, including
+old UTC projections and admission before the next scan. On a spare
+profile, verify that a time-zone change is visible on refresh and after
+restart; compare the original scheduled instants in history. Do not use
+workflows with real effects for this check.
+
 ### Missing MCP stdio replies
 
 An MCP server can perform an operation and never reply. The original

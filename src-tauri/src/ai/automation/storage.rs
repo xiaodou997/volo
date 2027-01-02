@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use super::{advance_next_run, initial_next_run, is_due, validate_automation, WorkflowAutomation};
+use super::{
+    advance_next_run, daily_from_date, initial_next_run, is_due, validate_automation,
+    AutomationTrigger, WorkflowAutomation,
+};
 use crate::error::{Result, VoloError};
 
 const MAX_PERSISTED_AUTOMATION_ID_BYTES: usize = 128;
@@ -28,6 +31,16 @@ const ATTEMPT_STATES: [&str; 6] = [
     "cancelled",
 ];
 
+// Only the next, not-yet-staged daily slot floats with the device clock.
+// Keep both bounds fixed until that slot advances. Recomputing from "now"
+// could skip late work, repeat an already executed day or change a DST fold.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+struct DailySlot {
+    date: NaiveDate,
+    #[serde(with = "chrono::serde::ts_milliseconds")]
+    after: DateTime<Utc>,
+}
+
 /// 后端托管的 Automation 持久化记录。
 ///
 /// renderer 只提交 `WorkflowAutomation` definition；`next_run_at` 始终由后端计算和维护，
@@ -39,6 +52,8 @@ pub struct AutomationRecord {
     pub automation: WorkflowAutomation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daily_slot: Option<DailySlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Read model for a pending retry. On disk only older definitions carry
     // this field; never persist a projection from the journal back into JSON.
@@ -69,6 +84,34 @@ impl AutomationRetryState {
 }
 
 impl AutomationRecord {
+    fn set_deadline(&mut self, next: DateTime<Utc>, after: DateTime<Utc>) {
+        self.next_run_at = Some(format_time(next));
+        self.daily_slot = match self.automation.trigger {
+            AutomationTrigger::Daily { .. } => Some(DailySlot {
+                date: next.with_timezone(&Local).date_naive(),
+                after,
+            }),
+            AutomationTrigger::Interval { .. } => None,
+        };
+    }
+
+    // nextRunAt is the last UTC projection. All consumers (editor, scan,
+    // admission and retry creation) resolve the same slot on read, without
+    // rewriting a plan on each tick. An old UTC-only record keeps its first
+    // deadline: neither its original civil date nor its lower bound is known.
+    fn resolve_deadline<Tz: TimeZone>(&mut self, zone: &Tz) -> Result<()> {
+        let cached = self.parsed_next_run()?;
+        if let (Some(slot), AutomationTrigger::Daily { hour, minute }) =
+            (self.daily_slot, &self.automation.trigger)
+        {
+            let next = daily_from_date(zone, slot.date, *hour, *minute, slot.after)?;
+            if cached != Some(next) {
+                self.next_run_at = Some(format_time(next));
+            }
+        }
+        Ok(())
+    }
+
     pub fn parsed_next_run(&self) -> Result<Option<DateTime<Utc>>> {
         self.next_run_at
             .as_deref()
@@ -130,10 +173,10 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 }
 
 fn parse_record(content: &str) -> Result<AutomationRecord> {
-    let record: AutomationRecord = serde_json::from_str(content)?;
+    let mut record: AutomationRecord = serde_json::from_str(content)?;
     validate_automation(&record.automation)?;
     automation_file_name(&record.automation.id)?;
-    record.parsed_next_run()?;
+    record.resolve_deadline(&Local)?;
     if let Some(retry) = &record.retry_state {
         retry.parsed_retry_at()?;
         if let Some(original) = &retry.original_scheduled_for {
@@ -395,29 +438,22 @@ pub(super) fn save_if_unchanged(
     } else {
         uuid::Uuid::new_v4().to_string()
     };
-    let (next_run_at, retry_state) = if !automation.enabled {
-        (None, None)
-    } else if preserve_schedule {
-        let old = &existing.as_ref().unwrap().0;
-        (
-            old.next_run_at.clone(),
-            if same_definition {
-                old.retry_state.clone()
-            } else {
-                None
-            },
-        )
-    } else {
-        (
-            Some(format_time(initial_next_run(&automation.trigger, now)?)),
-            None,
-        )
-    };
     let mut record = AutomationRecord {
         automation,
-        next_run_at,
-        retry_state,
+        next_run_at: None,
+        daily_slot: None,
+        retry_state: None,
     };
+    if preserve_schedule {
+        let (old, _) = existing.unwrap();
+        record.next_run_at = old.next_run_at;
+        record.daily_slot = old.daily_slot;
+        if same_definition {
+            record.retry_state = old.retry_state;
+        }
+    } else if record.automation.enabled {
+        record.set_deadline(initial_next_run(&record.automation.trigger, now)?, now);
+    }
     if !same_definition {
         // Definition edits invalidate pending old work, not work whose
         // external effects have already started. Generations prevent ABA.
@@ -793,20 +829,16 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
             continue;
         }
         let Some(scheduled_for) = next_run else {
-            record.next_run_at = Some(format_time(initial_next_run(
-                &record.automation.trigger,
-                now,
-            )?));
+            record.set_deadline(initial_next_run(&record.automation.trigger, now)?, now);
             record.retry_state = None;
             put_record(&tx, &record, &generation)?;
             continue;
         };
         if is_due(scheduled_for, now) {
-            record.next_run_at = Some(format_time(advance_next_run(
-                &record.automation.trigger,
-                scheduled_for,
+            record.set_deadline(
+                advance_next_run(&record.automation.trigger, scheduled_for, now)?,
                 now,
-            )?));
+            );
             record.retry_state = None;
             enqueue(
                 &tx,
@@ -965,11 +997,10 @@ fn mark_running(
     if started && missed {
         // The pending regular occurrence is the one catch-up. Keep its ID
         // and planned time. Skip only slots missed BEFORE execution starts.
-        record.next_run_at = Some(format_time(advance_next_run(
-            &record.automation.trigger,
-            next,
+        record.set_deadline(
+            advance_next_run(&record.automation.trigger, next, now)?,
             now,
-        )?));
+        );
         put_record(tx, &record, &generation)?;
     }
     Ok(started)
@@ -1084,9 +1115,10 @@ pub(crate) fn finish_attempt(
 }
 #[cfg(test)]
 mod tests {
+    mod daily;
+
     use super::*;
-    use crate::ai::automation::{AutomationRetryPolicy, AutomationTrigger};
-    use chrono::TimeZone;
+    use crate::ai::automation::AutomationRetryPolicy;
 
     fn test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1809,6 +1841,7 @@ mod tests {
         let record = AutomationRecord {
             automation: automation(id, 15, true),
             next_run_at: Some(format_time(at(12, 15))),
+            daily_slot: None,
             retry_state: None,
         };
         let path = dir.join(automation_file_name(id).unwrap());
