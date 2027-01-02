@@ -156,6 +156,9 @@ fn resolve_daily_occurrence<Tz: TimeZone>(
             .checked_add_signed(Duration::minutes(offset))
             .ok_or_else(|| VoloError::Other("automation daily time overflow".to_string()))?;
 
+        if probe.date() != date {
+            break;
+        }
         match timezone.from_local_datetime(&probe) {
             LocalResult::Single(value) => {
                 let candidate = value.with_timezone(&Utc);
@@ -170,9 +173,9 @@ fn resolve_daily_occurrence<Tz: TimeZone>(
         }
     }
 
-    Err(VoloError::Other(
-        "automation daily 时间在本地时区中无法解析".to_string(),
-    ))
+    // A zone can skip a civil date altogether. Don't materialize a
+    // different day's slot or block unrelated definitions in this scan.
+    Ok(None)
 }
 
 fn next_daily_run_in_timezone<Tz: TimeZone>(
@@ -189,10 +192,21 @@ fn next_daily_run_in_timezone<Tz: TimeZone>(
     }
 
     let after_local_date = after.with_timezone(timezone).date_naive();
-    let mut date = earliest_date
+    let date = earliest_date
         .filter(|date| *date > after_local_date)
         .unwrap_or(after_local_date);
+    daily_from_date(timezone, date, hour, minute, after)
+}
 
+// A persisted slot already has its calendar floor. Start there instead
+// of converting every plan's creation timestamp to local time on each scan.
+fn daily_from_date<Tz: TimeZone>(
+    timezone: &Tz,
+    mut date: NaiveDate,
+    hour: u32,
+    minute: u32,
+    after: DateTime<Utc>,
+) -> Result<DateTime<Utc>> {
     // 正常情况下最多检查今天/明天；保留 8 天上限用于异常时区边界，避免无限循环。
     for _ in 0..8 {
         if let Some(candidate) = resolve_daily_occurrence(timezone, date, hour, minute, after)? {
