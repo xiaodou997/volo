@@ -105,6 +105,7 @@ async function cancel(item: AutomationAttempt) {
           <p v-else><span>原计划</span> {{ formatAttemptTime(item.scheduledFor) }}</p>
           <p v-if="item.attempt"><span>重试到期</span> {{ formatAttemptTime(item.dueAt) }}</p>
           <p v-if="item.status === 'running'">{{ item.stopRequested ? '等待当前步骤返回。请刷新记录查看结果。' : '已领取，尚无最终结果。' }}</p>
+          <p v-else-if="item.status === 'cancelled' && item.workflowChanged">工作流步骤已变更，本次重试未执行。下次按正常计划运行。</p>
           <p v-else-if="item.stopRequested && item.status === 'completed'">任务已执行完成，停止请求未能阻止本次执行。</p>
           <p v-else-if="item.stopRequested && item.status === 'failed'">本次执行失败，已收到停止请求，不自动重试。</p>
           <p v-else-if="item.stopRequested && item.status === 'cancelled'">未执行的步骤已跳过，已完成的操作不会撤回。</p>

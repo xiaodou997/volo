@@ -141,6 +141,13 @@ test('only pending retries show as waiting, even if their deadline has passed', 
   assert.equal(attemptLabel({ status: 'cancelled', attempt: 2 }), '已取消');
 });
 
+test('a changed workflow skips a retry even if a stop request raced it', () => {
+  const retry = { attempt: 1, workflowChanged: true };
+  assert.equal(attemptLabel({ ...retry, status: 'cancelled' }), '已跳过重试');
+  assert.equal(attemptLabel({ ...retry, status: 'cancelled', stopRequested: true }), '已跳过重试');
+  assert.equal(attemptLabel({ ...retry, status: 'indeterminate' }), '结果待核实');
+});
+
 test('attempt timestamps show the local year and do not invent invalid times', () => {
   assert.equal(formatAttemptTime('not-a-date'), '时间未知');
   const sample = '2026-12-31T23:30:00.000Z';

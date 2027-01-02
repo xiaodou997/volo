@@ -97,6 +97,62 @@ fn check_stop(
     blocking(move || gate.requested())
 }
 
+/// The same in-memory definition is checked and executed. Never reopen the
+/// file between the comparison and MCP, AI or tool setup.
+struct PreparedWorkflow {
+    workflow: Workflow,
+    digest: Option<[u8; 32]>,
+}
+
+impl PreparedWorkflow {
+    fn check(claim: &DueAutomation, workflow: Workflow) -> Result<Self, AttemptOutcome> {
+        use sha2::{Digest, Sha256};
+
+        let expected = claim.retry_digest.as_deref();
+        let needs_retry = claim
+            .automation
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| claim.retry_attempt.unwrap_or(0) < policy.max_retries);
+        if expected.is_none() && !needs_retry {
+            return Ok(Self {
+                workflow,
+                digest: None,
+            });
+        }
+
+        // Stream the parsed steps into the digest on the loader thread. Ignore
+        // the display title; scope the comparison to this plan and occurrence.
+        let mut hash = Sha256::new();
+        hash.update(b"volo:retry-steps:v1");
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                &claim.generation,
+                claim.scheduled_for,
+                &workflow.id,
+                &workflow.steps,
+            ),
+        )
+        .map_err(|_| AttemptOutcome::FailedNoReplay)?;
+        let digest: [u8; 32] = hash.finalize().into();
+        if expected.is_some_and(|old| old != digest) {
+            return Err(AttemptOutcome::WorkflowChanged);
+        }
+        Ok(Self {
+            workflow,
+            digest: Some(digest),
+        })
+    }
+
+    fn bind(&self, outcome: AttemptOutcome) -> AttemptOutcome {
+        match (outcome, self.digest) {
+            (AttemptOutcome::Failed, Some(digest)) => AttemptOutcome::FailedOn(digest),
+            _ => outcome,
+        }
+    }
+}
+
 async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> AttemptOutcome {
     let automation_id = claim.automation.id.clone();
     let workflow_id = claim.automation.workflow_id.clone();
@@ -105,25 +161,24 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
 
     let handle = app.clone();
     let load = tokio::task::spawn_blocking(move || {
-        load_saved_workflow(&handle, &claim.automation.workflow_id)
+        let workflow = load_saved_workflow(&handle, &claim.automation.workflow_id)
+            .map_err(|error| {
+                tracing::warn!(automation_id = %claim.automation.id, %error, "workflow load failed");
+                AttemptOutcome::Failed
+            })?;
+        PreparedWorkflow::check(&claim, workflow)
     });
-    let workflow = match load.await {
-        Ok(Ok(workflow)) => workflow,
+    let prepared = match load.await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(outcome)) => {
+            tracing::warn!(%automation_id, %workflow_id, %scheduled_for, ?retry_attempt, ?outcome,
+                "automation skipped before workflow setup");
+            return outcome;
+        }
         // Losing the worker is not a normal file error or a retry signal.
         Err(error) => {
             tracing::warn!(%automation_id, %workflow_id, %error, "workflow loader interrupted");
             return AttemptOutcome::Indeterminate;
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(
-                automation_id = %automation_id,
-                workflow_id = %workflow_id,
-                scheduled_for = %scheduled_for,
-                retry_attempt = ?retry_attempt,
-                "automation skipped because workflow could not be loaded: {}",
-                error
-            );
-            return AttemptOutcome::Failed;
         }
     };
 
@@ -131,9 +186,11 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
         WorkflowRunContext::automation(automation_id.clone(), scheduled_for, retry_attempt);
 
     let gate = Arc::new(gate);
-    match run_workflow_background(app, &workflow, None, run_context, || check_stop(&gate)).await {
+    let workflow = &prepared.workflow;
+    let run = run_workflow_background(app, workflow, None, run_context, || check_stop(&gate)).await;
+    let outcome = match run {
         Ok(execution) => {
-            let outcome = attempt_outcome(&workflow, &execution);
+            let outcome = attempt_outcome(workflow, &execution);
             tracing::info!(
                 automation_id = %automation_id,
                 workflow_id = %workflow_id,
@@ -159,7 +216,8 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
                 _ => AttemptOutcome::Failed,
             }
         }
-    }
+    };
+    prepared.bind(outcome)
 }
 
 #[cfg(test)]
@@ -351,6 +409,136 @@ mod tests {
             assert!(next.retry_attempt.is_none());
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn retry_checks_the_loaded_steps_even_if_the_file_changes_before_finish() {
+        use crate::ai::automation::{storage::list_attempts, AutomationRetryPolicy};
+
+        let root = test_root();
+        let workflows = root.join("workflows");
+        let dir = root.join("automations");
+        let mut workflow = Workflow {
+            id: "recipe".into(),
+            name: "First".into(),
+            steps: vec![
+                WorkflowStep::Tool {
+                    id: "read".into(),
+                    name: "reject".into(),
+                    args: json!({"nested": {"path": "private-input"}}),
+                },
+                WorkflowStep::Ai {
+                    id: "ask".into(),
+                    prompt: "private-prompt".into(),
+                },
+            ],
+        };
+        workflow_storage::save_workflow(&workflows, &workflow).unwrap();
+        save_automation(
+            &dir,
+            WorkflowAutomation {
+                id: "job".into(),
+                workflow_id: workflow.id.clone(),
+                enabled: true,
+                trigger: AutomationTrigger::Interval { every_minutes: 15 },
+                retry_policy: Some(AutomationRetryPolicy {
+                    max_retries: 2,
+                    backoff_minutes: 1,
+                }),
+            },
+            at(12, 0),
+        )
+        .unwrap();
+        let due = |minute| {
+            let now = at(12, minute);
+            scan_due(&dir, now, 4).unwrap();
+            start_next(&dir, || now).unwrap().unwrap()
+        };
+        let load = |claim: &DueAutomation| {
+            let saved =
+                workflow_storage::load_workflow(&workflows, &claim.automation.workflow_id).unwrap();
+            PreparedWorkflow::check(claim, saved)
+        };
+        let first = due(15);
+        let prepared = load(&first).unwrap();
+        let runner = WorkflowToolRunner::new(&SmokeToolExecutor);
+        let run = execute_scheduled_workflow(&prepared.workflow, Value::Null, &runner, || async {
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        let outcome = prepared.bind(attempt_outcome(&prepared.workflow, &run));
+        assert!(matches!(outcome, AttemptOutcome::FailedOn(_)));
+        for terminal in [
+            AttemptOutcome::Indeterminate,
+            AttemptOutcome::FailedNoReplay,
+            AttemptOutcome::Stopped,
+            AttemptOutcome::Completed,
+        ] {
+            assert_eq!(prepared.bind(terminal), terminal);
+        }
+        // Replace the recipe before committing the failure. Bind the loaded
+        // copy, not the newly saved file or the next attempt's first read.
+        let mut changed = workflow.clone();
+        changed.steps = vec![WorkflowStep::Tool {
+            id: "send".into(),
+            name: "notification_show".into(),
+            args: json!({}),
+        }];
+        workflow_storage::save_workflow(&workflows, &changed).unwrap();
+        finish_attempt(&dir, &first, outcome, at(12, 15)).unwrap();
+        let retry = due(16);
+        assert!(matches!(load(&retry), Err(AttemptOutcome::WorkflowChanged)));
+        workflow.name = "Renamed".into();
+        workflow_storage::save_workflow(&workflows, &workflow).unwrap();
+        let renamed = load(&retry).unwrap();
+        assert_eq!(renamed.digest, prepared.digest);
+
+        // A temporary load failure must carry the binding to the final retry.
+        workflow_storage::delete_workflow(&workflows, &workflow.id).unwrap();
+        finish_attempt(&dir, &retry, AttemptOutcome::Failed, at(12, 16)).unwrap();
+        workflow_storage::save_workflow(&workflows, &changed).unwrap();
+        let last = due(17);
+        assert_eq!(last.retry_attempt, Some(2));
+        assert_eq!(last.scheduled_for, first.scheduled_for);
+        assert!(PreparedWorkflow::check(&last, workflow.clone()).is_ok());
+        for index in 0..3 {
+            let mut other = workflow.clone();
+            match index {
+                0 => other.steps.reverse(),
+                1 => {
+                    if let WorkflowStep::Ai { prompt, .. } = &mut other.steps[1] {
+                        prompt.push('!');
+                    }
+                }
+                _ => {
+                    if let WorkflowStep::Tool { args, .. } = &mut other.steps[0] {
+                        args["nested"]["path"] = json!("different");
+                    }
+                }
+            }
+            assert!(matches!(
+                PreparedWorkflow::check(&last, other),
+                Err(AttemptOutcome::WorkflowChanged)
+            ));
+        }
+        let Err(skipped) = load(&last) else {
+            panic!("replacement must not run")
+        };
+        assert_eq!(skipped, AttemptOutcome::WorkflowChanged);
+        assert!(finish_attempt(&dir, &last, skipped, at(12, 17))
+            .unwrap()
+            .is_none());
+        let page = serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+        assert_eq!(page["items"][0]["status"], "cancelled");
+        assert_eq!(page["items"][0]["workflowChanged"], true);
+        for private in ["private-input", "private-prompt", "digest", "Digest"] {
+            assert!(!page.to_string().contains(private));
+        }
+        let next = due(30);
+        assert_eq!(next.retry_attempt, None);
+        assert_eq!(load(&next).unwrap().workflow, changed);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

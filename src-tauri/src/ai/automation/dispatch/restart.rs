@@ -46,7 +46,7 @@ fn exit_with_mixed_journal() {
     };
     fs::write(dir.join("effect"), claim("a").occurrence_id).unwrap();
     claim("b");
-    finish_attempt(&dir, &claim("c"), AttemptOutcome::Failed, due).unwrap();
+    finish_attempt(&dir, &claim("c"), AttemptOutcome::FailedOn([73; 32]), due).unwrap();
     // d, e, f have never been admitted. Don't release the lock via Drop.
     std::process::exit(81);
 }
@@ -83,6 +83,8 @@ async fn resume(dir: &Path, now: DateTime<Utc>) -> BTreeMap<Key, (String, DateTi
             dir,
             move || at,
             move |job, _gate| {
+                let bound = job.automation.id == "c" && job.retry_attempt.is_some();
+                assert_eq!(job.retry_digest, bound.then(|| vec![73; 32]));
                 let result = match (job.automation.id.as_str(), job.retry_attempt) {
                     ("d", None) => AttemptOutcome::Failed,
                     ("e", _) => AttemptOutcome::FailedNoReplay,

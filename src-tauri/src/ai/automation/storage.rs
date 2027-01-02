@@ -16,7 +16,7 @@ use super::{advance_next_run, initial_next_run, is_due, validate_automation, Wor
 use crate::error::{Result, VoloError};
 
 const MAX_PERSISTED_AUTOMATION_ID_BYTES: usize = 128;
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 // Trusted schema literals, shared by the v1 CHECK and the journal query.
 // A new status requires a schema migration for existing databases too.
 const ATTEMPT_STATES: [&str; 6] = [
@@ -97,6 +97,8 @@ pub struct DueAutomation {
     pub scheduled_for: DateTime<Utc>,
     /// None 表示正常 schedule；Some(n) 表示第 n 次 retry。
     pub retry_attempt: Option<u32>,
+    /// Only for a retry of a previously loaded workflow. Never sent over IPC.
+    pub(super) retry_digest: Option<Vec<u8>>,
 }
 
 pub fn automations_dir(app: &AppHandle) -> Result<PathBuf> {
@@ -188,6 +190,14 @@ fn open_store(dir: &Path) -> Result<Connection> {
         // rewrite or full-table constraint check during startup.
         tx.execute_batch(
             "ALTER TABLE attempts ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    if matches!(version, 0..=2) {
+        // Pre-v3 attempts have no trusted snapshot. Don't infer a digest
+        // from whichever workflow happens to be on disk during upgrade.
+        tx.execute_batch(
+            "ALTER TABLE attempts ADD COLUMN retry_digest BLOB;
+             ALTER TABLE attempts ADD COLUMN workflow_changed INTEGER NOT NULL DEFAULT 0",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else if version != SCHEMA_VERSION {
@@ -412,7 +422,7 @@ pub(super) fn save_if_unchanged(
         // Definition edits invalidate pending old work, not work whose
         // external effects have already started. Generations prevent ABA.
         tx.execute(
-            "UPDATE attempts SET status='cancelled' WHERE automation_id=?1 AND status='pending'",
+            "UPDATE attempts SET status='cancelled',retry_digest=NULL WHERE automation_id=?1 AND status='pending'",
             [&record.automation.id],
         )?;
     }
@@ -501,7 +511,7 @@ pub(super) fn delete_if_unchanged(dir: &Path, target: &EditTarget) -> Result<()>
         return Err(conflict());
     }
     tx.execute(
-        "UPDATE attempts SET status='cancelled' WHERE automation_id=?1 AND status='pending'",
+        "UPDATE attempts SET status='cancelled',retry_digest=NULL WHERE automation_id=?1 AND status='pending'",
         [id],
     )?;
     tx.commit()?;
@@ -522,6 +532,8 @@ pub struct AttemptSummary {
     status: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stop_requested: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    workflow_changed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -536,7 +548,7 @@ const PAGE_SIZE: usize = 10;
 
 fn page_sql(scoped: bool, unknown_only: bool) -> String {
     const SELECT: &str =
-        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status,stop_requested
+        "SELECT id,automation_id,json_extract(definition,'$.workflowId'),planned,due,attempt,status,stop_requested,workflow_changed
          FROM attempts";
     match (scoped, unknown_only) {
         (false, false) => format!("{SELECT} WHERE rowid<=?1 ORDER BY rowid DESC LIMIT ?2"),
@@ -622,6 +634,7 @@ pub(super) fn list_attempts(
                 attempt: r.get(5)?,
                 status: r.get(6)?,
                 stop_requested: r.get(7)?,
+                workflow_changed: r.get(8)?,
             })
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -638,7 +651,7 @@ pub(super) fn list_attempts(
 /// interrupt an in-flight effect or modify another occurrence's cadence.
 pub(super) fn cancel_pending(dir: &Path, automation_id: &str, attempt_id: &str) -> Result<bool> {
     Ok(open_store(dir)?.execute(
-        "UPDATE attempts SET status='cancelled'
+        "UPDATE attempts SET status='cancelled',retry_digest=NULL
          WHERE id=?1 AND automation_id=?2 AND status='pending'",
         params![attempt_id, automation_id],
     )? == 1)
@@ -724,10 +737,11 @@ fn enqueue(
     planned: DateTime<Utc>,
     due: DateTime<Utc>,
     attempt: u32,
+    retry_digest: Option<&[u8]>,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO attempts(id,automation_id,generation,planned,due,attempt,definition,status)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
+        "INSERT INTO attempts(id,automation_id,generation,planned,due,attempt,definition,status,retry_digest)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)",
         params![
             uuid::Uuid::new_v4().to_string(),
             record.automation.id,
@@ -735,7 +749,8 @@ fn enqueue(
             format_time(planned),
             format_time(due),
             attempt,
-            serde_json::to_string(&record.automation)?
+            serde_json::to_string(&record.automation)?,
+            retry_digest,
         ],
     )?;
     Ok(())
@@ -762,7 +777,7 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
         // A normal pending occurrence and any running attempt keep priority.
         if next_run.is_some_and(|t| is_due(t, now)) {
             tx.execute(
-                "UPDATE attempts SET status='cancelled'
+                "UPDATE attempts SET status='cancelled',retry_digest=NULL
                  WHERE automation_id=?1 AND generation=?2 AND status='pending' AND attempt>0",
                 params![record.automation.id, generation],
             )?;
@@ -793,7 +808,15 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
                 now,
             )?));
             record.retry_state = None;
-            enqueue(&tx, &record, &generation, scheduled_for, scheduled_for, 0)?;
+            enqueue(
+                &tx,
+                &record,
+                &generation,
+                scheduled_for,
+                scheduled_for,
+                0,
+                None,
+            )?;
             put_record(&tx, &record, &generation)?;
         } else if let Some(retry) = record.retry_state.take() {
             // Older builds kept a future retry only in the definition.
@@ -806,7 +829,7 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
                     .map(parse_time)
                     .transpose()?
                     .unwrap_or(due);
-                enqueue(&tx, &record, &generation, planned, due, retry.attempt)?;
+                enqueue(&tx, &record, &generation, planned, due, retry.attempt, None)?;
             }
             put_record(&tx, &record, &generation)?;
         }
@@ -825,7 +848,7 @@ pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Resul
 // restart, without sorting or loading the whole queue on every admission.
 fn pending(db: &Connection, now: DateTime<Utc>, limit: i64) -> Result<Vec<DueAutomation>> {
     let mut stmt = db.prepare(
-        "SELECT id,generation,planned,attempt,definition FROM attempts
+        "SELECT id,generation,planned,attempt,definition,CAST(retry_digest AS BLOB) FROM attempts
          WHERE status='pending' AND due<=?1 ORDER BY due,rowid LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![format_time(now), limit], |r| {
@@ -835,17 +858,19 @@ fn pending(db: &Connection, now: DateTime<Utc>, limit: i64) -> Result<Vec<DueAut
             r.get::<_, String>(2)?,
             r.get::<_, u32>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, Option<Vec<u8>>>(5)?,
         ))
     })?;
     let mut claims = Vec::new();
     for row in rows {
-        let (occurrence_id, generation, planned, attempt, definition) = row?;
+        let (occurrence_id, generation, planned, attempt, definition, retry_digest) = row?;
         claims.push(DueAutomation {
             automation: serde_json::from_str(&definition)?,
             occurrence_id,
             generation,
             scheduled_for: parse_time(&planned)?,
             retry_attempt: (attempt > 0).then_some(attempt),
+            retry_digest,
         });
     }
     Ok(claims)
@@ -933,7 +958,7 @@ fn mark_running(
         return Ok(false);
     }
     let started = tx.execute(
-        "UPDATE attempts SET status='running' WHERE id=?1 AND status='pending'
+        "UPDATE attempts SET status='running',retry_digest=NULL WHERE id=?1 AND status='pending'
         AND automation_id=?2 AND generation=?3",
         params![claim.occurrence_id, claim.automation.id, claim.generation],
     )? == 1;
@@ -956,6 +981,10 @@ pub(crate) enum AttemptOutcome {
     Stopped,
     /// Eligible for the configured retry policy.
     Failed,
+    /// Eligible failure after loading a specific set of executable steps.
+    FailedOn([u8; 32]),
+    /// This retry no longer matches the steps from its original occurrence.
+    WorkflowChanged,
     /// Known failure, but replay would repeat a potentially external effect.
     FailedNoReplay,
     Indeterminate,
@@ -974,17 +1003,24 @@ pub(crate) fn finish_attempt(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = match outcome {
         AttemptOutcome::Completed => "completed",
-        AttemptOutcome::Stopped => "cancelled",
-        AttemptOutcome::Failed | AttemptOutcome::FailedNoReplay => "failed",
+        AttemptOutcome::Stopped | AttemptOutcome::WorkflowChanged => "cancelled",
+        AttemptOutcome::Failed | AttemptOutcome::FailedOn(_) | AttemptOutcome::FailedNoReplay => {
+            "failed"
+        }
         AttemptOutcome::Indeterminate => "indeterminate",
     };
     // Resolve the stop/finish race under the same writer lock as retry
     // insertion. A late request cannot turn a real outcome into a stop.
     let stop_requested: bool = tx
         .query_row(
-            "UPDATE attempts SET status=?2 WHERE id=?1 AND status='running'
-             AND (?2!='cancelled' OR stop_requested=1) RETURNING stop_requested",
-            params![claim.occurrence_id, status],
+            "UPDATE attempts SET status=?2,workflow_changed=?3 WHERE id=?1 AND status='running'
+             AND (?3=0 OR attempt>0)
+             AND (?2!='cancelled' OR stop_requested=1 OR ?3=1) RETURNING stop_requested",
+            params![
+                claim.occurrence_id,
+                status,
+                outcome == AttemptOutcome::WorkflowChanged
+            ],
             |row| row.get(0),
         )
         .optional()?
@@ -994,7 +1030,16 @@ pub(crate) fn finish_attempt(
             )
         })?;
     let mut retry_record = None;
-    if outcome == AttemptOutcome::Failed && !stop_requested {
+    // An intervening file read error must not unbind a previously bound retry.
+    let digest = match &outcome {
+        AttemptOutcome::FailedOn(value) => Some(value.as_slice()),
+        AttemptOutcome::Failed => claim.retry_digest.as_deref(),
+        _ => {
+            tx.commit()?;
+            return Ok(None);
+        }
+    };
+    if !stop_requested {
         if let Some((mut record, generation)) = read_record(&tx, &claim.automation.id)? {
             if record.automation.enabled && generation == claim.generation {
                 if let Some(policy) = record.automation.retry_policy.as_ref() {
@@ -1021,6 +1066,7 @@ pub(crate) fn finish_attempt(
                             claim.scheduled_for,
                             retry_at,
                             attempt,
+                            digest,
                         )?;
                         record.retry_state = Some(AutomationRetryState {
                             attempt,
@@ -2217,6 +2263,80 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn v2_upgrade_preserves_unbound_retries_and_stop_requests() {
+        let dir = test_dir();
+        let retry = stage_retry(&dir);
+        save_automation(&dir, automation("other", 15, true), at(12, 0)).unwrap();
+        scan_due(&dir, at(12, 15), 4).unwrap();
+        let running = start_next(&dir, || at(12, 15)).unwrap().unwrap();
+        assert!(request_stop(&dir, "other", &running.occurrence_id).unwrap());
+        let page =
+            || serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+        let before = page();
+        let db = open_store(&dir).unwrap();
+        db.execute_batch(
+            "ALTER TABLE attempts DROP COLUMN workflow_changed;
+            ALTER TABLE attempts DROP COLUMN retry_digest; PRAGMA user_version=2;",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(page(), before);
+        finish_attempt(&dir, &running, AttemptOutcome::Stopped, at(12, 15)).unwrap();
+        assert_eq!(start_next(&dir, || at(12, 16)).unwrap(), Some(retry));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_digest_is_only_kept_while_pending_and_never_sent_to_the_editor() {
+        for action in ["cancel", "expire", "edit", "delete", "start"] {
+            let dir = test_dir();
+            save_automation(&dir, retry_automation("job", 15, 2, 1), at(12, 0)).unwrap();
+            scan_due(&dir, at(12, 15), 4).unwrap();
+            let first = start_next(&dir, || at(12, 15)).unwrap().unwrap();
+            assert!(
+                finish_attempt(&dir, &first, AttemptOutcome::WorkflowChanged, at(12, 15)).is_err()
+            );
+            finish_attempt(&dir, &first, AttemptOutcome::FailedOn([73; 32]), at(12, 15)).unwrap();
+            let pending = || {
+                open_store(&dir)
+                    .unwrap()
+                    .query_row("SELECT count(retry_digest) FROM attempts", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(pending(), 1);
+            let page = list_attempts(&dir, None, None, false).unwrap();
+            let fields = serde_json::to_value(&page.items[0]).unwrap();
+            assert_eq!(fields.as_object().unwrap().len(), 7);
+            assert!(!serde_json::to_string(&list_for_editor(&dir).unwrap())
+                .unwrap()
+                .contains("igest"));
+            match action {
+                "cancel" => assert!(cancel_pending(&dir, "job", &page.items[0].id).unwrap()),
+                "expire" => {
+                    scan_due(&dir, at(12, 30), 4).unwrap();
+                }
+                "edit" => {
+                    save_automation(&dir, automation("job", 20, true), at(12, 15)).unwrap();
+                }
+                "delete" => delete_automation(&dir, "job").unwrap(),
+                _ => {
+                    let retry = start_next(&dir, || at(12, 16)).unwrap().unwrap();
+                    assert_eq!(retry.retry_digest, Some(vec![73; 32]));
+                    assert!(request_stop(&dir, "job", &retry.occurrence_id).unwrap());
+                    finish_attempt(&dir, &retry, AttemptOutcome::WorkflowChanged, at(12, 16))
+                        .unwrap();
+                    let latest = &list_attempts(&dir, None, None, false).unwrap().items[0];
+                    assert!(latest.workflow_changed && latest.stop_requested);
+                }
+            }
+            assert_eq!(pending(), 0, "{action}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn v1_upgrade_preserves_pending_attempts_and_concurrent_openers() {
         let dir = test_dir();
         save_automation(&dir, automation("job", 15, true), at(12, 0)).unwrap();
@@ -2226,7 +2346,9 @@ mod tests {
         open_store(&dir)
             .unwrap()
             .execute_batch(
-                "ALTER TABLE attempts DROP COLUMN stop_requested; PRAGMA user_version=1;",
+                "ALTER TABLE attempts DROP COLUMN workflow_changed;
+                 ALTER TABLE attempts DROP COLUMN retry_digest;
+                 ALTER TABLE attempts DROP COLUMN stop_requested; PRAGMA user_version=1;",
             )
             .unwrap();
         let barrier = std::sync::Barrier::new(2);
@@ -2248,14 +2370,15 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            2
+            SCHEMA_VERSION
         );
-        db.pragma_update(None, "user_version", 3).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         assert!(open_store(&dir).is_err());
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            3
+            SCHEMA_VERSION + 1
         );
         drop(db);
         fs::remove_dir_all(dir).unwrap();
