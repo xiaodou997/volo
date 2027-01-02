@@ -543,12 +543,26 @@ latency. The prior scheduler did not rescan while waiting for a batch.
 Close older Volo processes before upgrading. The store uses the existing
 app-data `automations/` directory, `automations.sqlite3` and
 `scheduler.lock`; legacy JSON bytes are moved into `legacy-v1/`.
-Migration validates all records before moving, imports both the root and
-archive on an interrupted first migration, rejects duplicate IDs or invalid
-records, and commits the schema marker with all definitions. No original
-definition is rewritten. The old JSON scanner won't see archived records;
-new definitions are never dual-written. A malformed legacy record must be
-repaired from backup before migration can proceed.
+On first import, only JSON files in the original directory can seed a
+new database. An archive is not a queue: it can contain plans that were
+later disabled or deleted, or deadlines that have already run.
+
+With legacy plans, the first transaction validates the entire set and
+persists the definitions and generations with a non-runnable staging
+version (`-3`). Before moving any files, a second transaction checks that
+the root and archive together still match that set, without duplicates
+or attempts. It finishes the moves and activates v3. If interrupted,
+another opener can finish from that staging database without regenerating
+IDs. No original file is rewritten. Empty installs and v1/v2 upgrades
+do not need this extra transaction. Normal v3 opens do not scan the archive.
+
+**If startup reports an orphaned archive or a staging mismatch**, stop
+Volo and preserve the entire directory. A missing or empty database beside
+archived JSON cannot be distinguished from an older interrupted import
+without a staging record. Neither is resumed automatically. Recover a
+matched offline backup, including the database, and reconcile past effects
+before enabling schedules. Do not move archived JSON back to the root or
+edit the schema marker. This does not detect a complete but stale backup.
 
 Back up the whole app-data directory with Volo stopped before upgrade.
 Do not run old and new binaries simultaneously. Old Volo cannot read the
@@ -559,8 +573,8 @@ that backup. No procedure should delete the SQLite database merely to make
 an old client start. The migration has not run on a real user profile.
 
 Schema v2 adds a single `stop_requested` flag, off for existing rows.
-Both the v1 upgrade and a fresh import set the version marker in the same
-transaction as the change. No status, index or history is rebuilt. Older
+The v1 upgrade sets the version marker in the same transaction as the
+change. No status, index or history is rebuilt. Older
 v1 schedulers reject v2 on open; do not manually lower the schema version.
 First rehearse with an offline copy and check both the journal and upcoming
 tasks before enabling a new scheduler. A new `stopped` audit record may
