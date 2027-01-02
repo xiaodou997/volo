@@ -153,7 +153,22 @@ impl PreparedWorkflow {
     }
 }
 
+pub(super) fn run_context(claim: &DueAutomation) -> WorkflowRunContext {
+    let mut context = WorkflowRunContext::automation(
+        claim.automation.id.clone(),
+        claim.scheduled_for,
+        claim.retry_attempt,
+    );
+    // Only canonical journal IDs can name a file. An unrecognised legacy ID
+    // still gets a normal, unlinked audit, never a guessed association.
+    context.attempt_id = uuid::Uuid::parse_str(&claim.occurrence_id)
+        .ok()
+        .filter(|id| id.to_string() == claim.occurrence_id);
+    context
+}
+
 async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> AttemptOutcome {
+    let run_context = run_context(&claim);
     let automation_id = claim.automation.id.clone();
     let workflow_id = claim.automation.workflow_id.clone();
     let scheduled_for = claim.scheduled_for;
@@ -181,9 +196,6 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
             return AttemptOutcome::Indeterminate;
         }
     };
-
-    let run_context =
-        WorkflowRunContext::automation(automation_id.clone(), scheduled_for, retry_attempt);
 
     let gate = Arc::new(gate);
     let workflow = &prepared.workflow;

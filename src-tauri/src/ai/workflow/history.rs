@@ -22,6 +22,7 @@ pub enum WorkflowRunSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowRunContext {
+    pub attempt_id: Option<uuid::Uuid>,
     pub source: WorkflowRunSource,
     pub automation_id: Option<String>,
     pub scheduled_for: Option<DateTime<Utc>>,
@@ -31,6 +32,7 @@ pub struct WorkflowRunContext {
 impl WorkflowRunContext {
     pub fn manual() -> Self {
         Self {
+            attempt_id: None,
             source: WorkflowRunSource::Manual,
             automation_id: None,
             scheduled_for: None,
@@ -44,6 +46,7 @@ impl WorkflowRunContext {
         retry_attempt: Option<u32>,
     ) -> Self {
         Self {
+            attempt_id: None,
             source: WorkflowRunSource::Automation,
             automation_id: Some(automation_id.into()),
             scheduled_for: Some(scheduled_for),
@@ -108,6 +111,28 @@ fn harden_dir(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn harden_dir(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+// The existing run ID is also the file stem. A scheduled attempt already
+// has a unique ID; use it directly rather than maintaining a second index.
+fn scheduled_id(id: uuid::Uuid) -> String {
+    format!("attempt-{id}")
+}
+
+pub(crate) fn read_attempt(dir: &Path, id: uuid::Uuid) -> Result<Option<WorkflowRunRecord>> {
+    let key = scheduled_id(id);
+    let path = dir.join(format!("{key}.json"));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() => return Ok(None),
+        Ok(_) => {}
+    }
+    let record: WorkflowRunRecord = serde_json::from_slice(&fs::read(path)?)?;
+    if record.id != key || record.source != WorkflowRunSource::Automation {
+        return Ok(None);
+    }
+    Ok(Some(record))
 }
 
 fn run_id(started_at: DateTime<Utc>) -> String {
@@ -193,7 +218,10 @@ pub fn build_record_with_context(
     duration_ms: u64,
 ) -> WorkflowRunRecord {
     WorkflowRunRecord {
-        id: run_id(started_at),
+        id: context
+            .attempt_id
+            .map(scheduled_id)
+            .unwrap_or_else(|| run_id(started_at)),
         workflow_id: workflow.id.clone(),
         workflow_name: workflow.name.clone(),
         source: context.source,

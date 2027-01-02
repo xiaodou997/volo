@@ -703,6 +703,42 @@ pub(super) fn list_attempts(
     })
 }
 
+pub(super) struct AuditTarget {
+    pub status: String,
+    pub workflow_id: String,
+    pub planned: String,
+    pub attempt: u32,
+}
+
+// Inspect the immutable snapshot, not today's possibly replaced definition.
+// Unlike an editor read, this must never create or upgrade a database.
+pub(super) fn audit_target(dir: &Path, owner: &str, id: uuid::Uuid) -> Result<Option<AuditTarget>> {
+    let db = Connection::open_with_flags(
+        dir.join("automations.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))? != SCHEMA_VERSION {
+        return Err(VoloError::Other("unexpected automation schema".into()));
+    }
+    Ok(db
+        .query_row(
+            "SELECT json_extract(definition,'$.workflowId'), planned, attempt, status
+             FROM attempts WHERE id=?1 AND automation_id=?2 AND
+             (status IN ('completed','failed','indeterminate') OR
+              (status='cancelled' AND stop_requested=1 AND workflow_changed=0))",
+            params![id.to_string(), owner],
+            |row| {
+                Ok(AuditTarget {
+                    workflow_id: row.get(0)?,
+                    planned: row.get(1)?,
+                    attempt: row.get(2)?,
+                    status: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// Competes with pending → running under SQLite's writer lock. Never
 /// interrupt an in-flight effect or modify another occurrence's cadence.
 pub(super) fn cancel_pending(dir: &Path, automation_id: &str, attempt_id: &str) -> Result<bool> {

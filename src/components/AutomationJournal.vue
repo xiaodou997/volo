@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import AutomationAudit from './AutomationAudit.vue';
 import { attemptLabel, formatAttemptTime, type AutomationAttempt, type AutomationAttemptPage } from '../automation/model';
 
 const props = defineProps<{ selectedId?: string }>();
@@ -15,12 +16,14 @@ defineExpose({ cancelling });
 const notice = ref('');
 const error = ref('');
 const confirmId = ref('');
+const expandedId = ref('');
 const journal = ref<HTMLElement | null>(null);
 let revision = 0;
 
 async function read(path: (string | null)[] = [null], message = '') {
   const request = ++revision;
   confirmId.value = '';
+  expandedId.value = '';
   notice.value = message;
   loading.value = true;
   error.value = '';
@@ -113,6 +116,13 @@ async function cancel(item: AutomationAttempt) {
             <summary>执行编号</summary>
             <code>{{ item.id }}</code>
           </details>
+          <template v-if="['completed', 'failed', 'indeterminate'].includes(item.status)
+            || (item.status === 'cancelled' && item.stopRequested && !item.workflowChanged)">
+            <button :aria-expanded="expandedId === item.id" @click="expandedId = expandedId === item.id ? '' : item.id">
+              {{ expandedId === item.id ? '收起详情' : '查看本地详情' }}
+            </button>
+            <AutomationAudit v-if="expandedId === item.id" :item="item" />
+          </template>
           <template v-if="item.status === 'pending' || (item.status === 'running' && !item.stopRequested)">
             <div v-if="confirmId === item.id" class="tools">
               <p v-if="item.status === 'running'">停止后续步骤？当前步骤会继续，已完成的操作不会撤回。下次正常调度不受影响。</p>

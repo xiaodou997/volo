@@ -4,7 +4,8 @@ use chrono::Utc;
 use tauri::{AppHandle, Manager};
 
 use crate::ai::tools::ToolRegistry;
-use crate::ai::workflow::commands::storage as workflows;
+use crate::ai::workflow::commands::{history, storage as workflows};
+use crate::ai::workflow::{WorkflowExecutionStatus, WorkflowStepStatus};
 use crate::core::capability::{capability_meta, RiskLevel};
 use crate::core::permission::{enforce_background, PermissionEngine};
 use crate::error::{Result, VoloError};
@@ -78,6 +79,92 @@ pub async fn automation_attempts(
     })
     .await
 }
+
+// Local evidence only. Keep arbitrary tool errors, step arguments and paths
+// out of this projection; never turn a file result into a scheduler outcome.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptAudit {
+    attempt_id: String,
+    started_at: String,
+    duration_ms: u64,
+    status: WorkflowExecutionStatus,
+    completed_steps: usize,
+    interrupted_step: Option<WorkflowStepStatus>,
+}
+
+fn read_audit(
+    plans: &Path,
+    runs: &Path,
+    automation_id: &str,
+    attempt_id: &str,
+) -> Result<Option<AttemptAudit>> {
+    let Ok(id) = uuid::Uuid::parse_str(attempt_id) else {
+        return Ok(None);
+    };
+    if id.to_string() != attempt_id {
+        return Ok(None);
+    }
+    let Some(target) = storage::audit_target(plans, automation_id, id)? else {
+        return Ok(None);
+    };
+    let Some(run) = history::read_attempt(runs, id)? else {
+        return Ok(None);
+    };
+    // A lost terminal write may leave an indeterminate row even when the
+    // local audit survived. Never show contradictory known outcomes.
+    let agrees = matches!(
+        (target.status.as_str(), run.status),
+        ("indeterminate", _)
+            | ("completed", WorkflowExecutionStatus::Completed)
+            | ("failed", WorkflowExecutionStatus::Failed)
+            | ("cancelled", WorkflowExecutionStatus::Stopped)
+    );
+    if !agrees
+        || run.automation_id.as_deref() != Some(automation_id)
+        || run.workflow_id != target.workflow_id
+        || run.scheduled_for.as_deref() != Some(target.planned.as_str())
+        || run.retry_attempt != (target.attempt > 0).then_some(target.attempt)
+        || chrono::DateTime::parse_from_rfc3339(&run.started_at).is_err()
+    {
+        return Ok(None);
+    }
+    let completed_steps = run
+        .steps
+        .iter()
+        .take_while(|s| s.status == WorkflowStepStatus::Completed)
+        .count();
+    Ok(Some(AttemptAudit {
+        attempt_id: id.to_string(),
+        started_at: run.started_at,
+        duration_ms: run.duration_ms,
+        status: run.status,
+        completed_steps,
+        interrupted_step: run.steps.get(completed_steps).map(|s| s.status),
+    }))
+}
+
+#[tauri::command]
+pub async fn automation_attempt_audit(
+    app: AppHandle,
+    automation_id: String,
+    attempt_id: String,
+) -> Result<Option<AttemptAudit>> {
+    blocking(move || {
+        read_audit(
+            &storage::automations_dir(&app)?,
+            &history::workflow_runs_dir(&app)?,
+            &automation_id,
+            &attempt_id,
+        )
+    })
+    .await
+    .map_err(|_| VoloError::Other("无法读取本地运行详情".into()))
+}
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod audit_tests;
 
 #[tauri::command]
 pub async fn automation_cancel_pending(
