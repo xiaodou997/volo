@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::error::{Result, VoloError};
@@ -31,30 +33,58 @@ pub(crate) fn resolve_workflow_value(value: &Value, context: &WorkflowContext) -
     }
 }
 
+enum Binding<'a> {
+    Input,
+    Previous,
+    Step(&'a str),
+    Literal,
+}
+
+// The runtime and preflight must agree on exact matches, including dotted IDs.
+fn binding(text: &str) -> Binding<'_> {
+    match text {
+        INPUT_REF => Binding::Input,
+        PREVIOUS_REF => Binding::Previous,
+        _ => text
+            .strip_prefix(STEP_REF_PREFIX)
+            .and_then(|rest| rest.strip_suffix('}'))
+            .map_or(Binding::Literal, Binding::Step),
+    }
+}
+
+/// Inspect only the original JSON values, never keys, prompts or substituted data.
+pub(super) fn check(value: &Value, prior: &HashSet<&str>, step: usize) -> Result<()> {
+    let reason = match value {
+        Value::Array(items) => return items.iter().try_for_each(|v| check(v, prior, step)),
+        Value::Object(map) => return map.values().try_for_each(|v| check(v, prior, step)),
+        Value::String(text) => match binding(text) {
+            Binding::Previous if prior.is_empty() => "没有上一步，不能引用 ${previous}",
+            Binding::Step("") => "${steps.} 缺少步骤 ID",
+            Binding::Step(id) if !prior.contains(id) => "${steps.…} 只能引用前面已有的步骤 ID",
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    Err(VoloError::Other(format!(
+        "工作流第 {step} 步引用错误：{reason}。请先修正工作流。"
+    )))
+}
+
 fn resolve_string(text: &str, context: &WorkflowContext) -> Result<Value> {
-    if text == INPUT_REF {
-        return Ok(context.input().clone());
-    }
-    if text == PREVIOUS_REF {
-        return context.previous_output().cloned().ok_or_else(|| {
+    match binding(text) {
+        Binding::Input => Ok(context.input().clone()),
+        Binding::Previous => context.previous_output().cloned().ok_or_else(|| {
             VoloError::Other("workflow 引用 ${previous} 时还没有上一步输出".to_string())
-        });
-    }
-    if let Some(step_id) = text
-        .strip_prefix(STEP_REF_PREFIX)
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        if step_id.is_empty() {
-            return Err(VoloError::Other(
-                "workflow step 引用缺少 step id: ${steps.}".to_string(),
-            ));
-        }
-        return context
+        }),
+        Binding::Step("") => Err(VoloError::Other(
+            "workflow step 引用缺少 step id: ${steps.}".to_string(),
+        )),
+        Binding::Step(step_id) => context
             .output(step_id)
             .cloned()
-            .ok_or_else(|| VoloError::Other(format!("workflow 找不到 step 输出: {}", step_id)));
+            .ok_or_else(|| VoloError::Other(format!("workflow 找不到 step 输出: {}", step_id))),
+        Binding::Literal => Ok(Value::String(text.to_string())),
     }
-    Ok(Value::String(text.to_string()))
 }
 
 #[cfg(test)]

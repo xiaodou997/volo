@@ -1109,7 +1109,7 @@ pub(crate) enum AttemptOutcome {
     FailedOn([u8; 32]),
     /// This retry no longer matches the steps from its original occurrence.
     WorkflowChanged,
-    /// Known failure, but replay would repeat a potentially external effect.
+    /// Known failure: replay is unsafe or cannot fix a definition error.
     FailedNoReplay,
     Indeterminate,
 }

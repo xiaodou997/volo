@@ -8,11 +8,7 @@ use crate::ai::llm::{ChatBackend, Message};
 use crate::ai::tool_executor::ToolExecutor;
 use crate::error::{Result, VoloError};
 
-use super::{WorkflowContext, WorkflowStep, WorkflowStepRunner};
-
-#[path = "bindings.rs"]
-mod bindings;
-use bindings::resolve_workflow_value;
+use super::{bindings::resolve_workflow_value, WorkflowContext, WorkflowStep, WorkflowStepRunner};
 
 const WORKFLOW_AI_SYSTEM_PROMPT: &str =
     "你正在执行 Volo Workflow 的一个 AI step。只完成当前 step 指令，并使用提供的 Workflow 上下文。";

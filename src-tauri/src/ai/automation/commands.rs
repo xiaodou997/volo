@@ -208,7 +208,10 @@ async fn save_schedule(
         if automation.enabled || !retaining {
             // A point-in-time check, not a lock across files and SQLite.
             // Execution still loads the latest definition and checks grants.
-            workflows::load_workflow(&definitions, &automation.workflow_id)?;
+            let workflow = workflows::load_workflow(&definitions, &automation.workflow_id)?;
+            if automation.enabled {
+                workflow.for_run()?;
+            }
         }
         storage::save_if_unchanged(&dir, automation, expected.as_ref(), Utc::now())
     })
@@ -253,7 +256,7 @@ fn prepare_approval(
     capability: &str,
     resource: Option<String>,
 ) -> Result<(String, Option<String>)> {
-    workflows::load_workflow(definitions, workflow_id)?;
+    workflows::load_workflow(definitions, workflow_id)?.for_run()?;
 
     let capability = capability.trim();
     if capability.is_empty() {
@@ -307,6 +310,39 @@ pub async fn permission_request_workflow_always(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn broken_bindings_allow_repair_and_pause_but_not_activation_or_grants() {
+        let root = std::env::temp_dir().join(format!("volo-binding-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("automations");
+        let definitions = root.join("workflows");
+        let save = |job, old| save_schedule(dir.clone(), definitions.clone(), job, old);
+        let mut job: WorkflowAutomation = serde_json::from_value(serde_json::json!({
+            "id":"job","workflowId":"wf","enabled":true,
+            "trigger":{"type":"interval","everyMinutes":15}
+        }))
+        .unwrap();
+        let definition = |body: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id":"wf","name":"Draft","steps":[
+                    {"id":"show","type":"tool","name":"notification_show","args":{"body":body}}
+                ]
+            }))
+            .unwrap()
+        };
+        workflows::save_workflow(&definitions, &definition("${input}")).unwrap();
+        let old = save(job.clone(), None).await.unwrap().target();
+        workflows::save_workflow(&definitions, &definition("${previous}")).unwrap();
+        assert!(save(job.clone(), Some(old.clone())).await.is_err());
+        assert!(prepare_approval(&definitions, "wf", "clipboard.read", None).is_err());
+        job.enabled = false;
+        let paused = save(job.clone(), Some(old)).await.unwrap();
+        job.enabled = true;
+        assert!(save(job.clone(), Some(paused.target())).await.is_err());
+        workflows::save_workflow(&definitions, &definition("fixed")).unwrap();
+        assert!(save(job, Some(paused.target())).await.is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn only_disabled_edits_can_retain_an_unavailable_exact_reference() {
@@ -484,6 +520,7 @@ pub async fn automation_permission_preflight(
     blocking(move || {
         let workflow_id = permission_workflow_id(&workflow_id)?;
         let workflow = crate::ai::workflow::commands::load_saved_workflow(&app, workflow_id)?;
+        workflow.for_run()?;
         preflight::analyze(&app, &workflow)
     })
     .await
