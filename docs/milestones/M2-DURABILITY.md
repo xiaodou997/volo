@@ -608,6 +608,34 @@ attempts arrive. A missing cursor is an error, not a silent page reset.
   reports no change. A stale cancellation never becomes a stop request.
   A missing acknowledgement requires a refresh.
 
+### Inspect a single run without replaying it
+
+In **自动化 → 查看记录**, expand **查看本地详情** on a finished attempt.
+The journal remains authoritative. The detail is a separate local audit,
+not proof of delivery, a successful external action or a reason to retry.
+For example, the audit may say completed but the process may have exited
+before the scheduler could store the result. The row stays **结果待核实**.
+
+New scheduled runs use `attempt-<journal UUID>` as their run ID and
+file stem. A detail request reads the journal by primary key in read-only
+mode and checks the plan owner and terminal state. It reads at most one
+audit, validates its identity, workflow, planned UTC, retry and known
+outcome, and returns only timing, status and step progress. It never
+scans the history directory or starts a workflow. No new index or schema.
+Manual runs and legacy files remain in normal history, whose recent list
+is still capped at 100.
+
+Missing exact detail does **not** imply the attempt never ran. Pre-execution
+failures and failed audit writes can leave no file. Older files lack this
+binding. Even a single match by name, planned time and retry can be a
+different generation of a recreated plan. Do not guess or backfill a link.
+As with the rest of local history, this assumes trusted app storage, not
+tamper protection. Keep the journal and audit directory together in backups.
+
+Run `cargo test --locked --lib ai::automation::commands::audit_tests` from
+`src-tauri` to exercise the history cap, indeterminate status, legacy
+singleton, stopped workflow, missing store and mismatched audit controls.
+
 ### Stop a running automation between steps
 
 Choose **停止后续步骤** and confirm. **已请求停止** means the request was
