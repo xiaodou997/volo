@@ -354,6 +354,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_file_write_never_replays_but_open_failure_remains_retryable() {
+        use crate::ai::automation::{storage::list_attempts, AutomationRetryPolicy};
+        use crate::ai::tools::write_opened_file;
+        use AttemptOutcome::{Completed, Failed, Indeterminate};
+
+        // A bounded slice accepts the first n bytes, then write_all reports
+        // WriteZero. None means no file was opened in the first place.
+        struct Export(Option<usize>);
+        impl ToolExecutor for Export {
+            fn execute<'a>(
+                &'a self,
+                name: &'a str,
+                args: Value,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async move {
+                    assert_eq!(name, "fs_write");
+                    let content = args["content"].as_str().unwrap();
+                    let mut bytes = [0u8; 32];
+                    let opened = self
+                        .0
+                        .map(|n| &mut bytes[..n])
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
+                    let result = write_opened_file(opened, content);
+                    if let Some(capacity) = self.0 {
+                        let n = capacity.min(content.len());
+                        assert_eq!(&bytes[..n], &content.as_bytes()[..n]);
+                    }
+                    if let Ok(value) = &result {
+                        assert_eq!(value, &json!(format!("写入 {} 字节", content.len())));
+                    }
+                    result
+                })
+            }
+        }
+
+        let workflow = Workflow {
+            id: "wf".into(),
+            name: "Export".into(),
+            steps: vec![WorkflowStep::Tool {
+                id: "save".into(),
+                name: "fs_write".into(),
+                args: json!({"path":"private-path", "content":"报告-private-payload"}),
+            }],
+        };
+        for (capacity, expected) in [
+            (None, Failed),
+            (Some(0), Indeterminate),
+            (Some(4), Indeterminate),
+            (Some(32), Completed),
+        ] {
+            let dir = test_root();
+            let job = WorkflowAutomation {
+                id: "job".into(),
+                workflow_id: workflow.id.clone(),
+                enabled: true,
+                trigger: AutomationTrigger::Interval { every_minutes: 15 },
+                retry_policy: Some(AutomationRetryPolicy {
+                    max_retries: 1,
+                    backoff_minutes: 1,
+                }),
+            };
+            save_automation(&dir, job, at(12, 0)).unwrap();
+            let now = at(12, 15);
+            scan_due(&dir, now, 4).unwrap();
+            let claim = start_next(&dir, || now).unwrap().unwrap();
+            let writer = Export(capacity);
+            let runner = WorkflowToolRunner::new(&writer);
+            let run = execute_scheduled_workflow(&workflow, Value::Null, &runner, || {
+                std::future::ready(Ok(false))
+            })
+            .await
+            .unwrap();
+            let outcome = attempt_outcome(&workflow, &run);
+            assert_eq!(outcome, expected);
+            assert!(!serde_json::to_string(&run).unwrap().contains("private-"));
+            let retry = expected == Failed;
+            assert_eq!(
+                finish_attempt(&dir, &claim, outcome, now)
+                    .unwrap()
+                    .is_some(),
+                retry
+            );
+            let page =
+                serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+            assert_eq!(page["hasUnknown"], expected == Indeterminate);
+            let due = at(12, 16);
+            scan_due(&dir, due, 4).unwrap();
+            let next = start_next(&dir, || due).unwrap();
+            assert_eq!(next.is_some(), retry);
+            if let Some(next) = next {
+                assert_eq!(next.retry_attempt, Some(1));
+                finish_attempt(&dir, &next, Completed, due).unwrap();
+            }
+            scan_due(&dir, at(12, 30), 4).unwrap();
+            let next = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+            assert_eq!(next.scheduled_for, at(12, 30));
+            assert!(next.retry_attempt.is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn failure_after_an_effect_stays_failed_but_never_replays_the_prefix() {
         use crate::ai::automation::{storage::list_attempts, AutomationRetryPolicy};
 

@@ -60,6 +60,23 @@ async fn read_approved_skill(dir: std::path::PathBuf, name: String) -> Result<St
     file_io(move || crate::ai::skill::load_skill_body(&dir, &name)).await
 }
 
+// File::create may have truncated the destination even if write_all
+// fails on the very first byte. The final contents are not known. Keep
+// open failures distinct. Don't put paths or payloads in the new error.
+pub(super) fn write_opened_file(
+    opened: std::io::Result<impl std::io::Write>,
+    content: &str,
+) -> Result<Value> {
+    let mut file = opened?;
+    file.write_all(content.as_bytes()).map_err(|error| {
+        VoloError::OutcomeUnknown(format!(
+            "写入失败（{}），目标文件可能已清空或只写入部分内容",
+            error.kind()
+        ))
+    })?;
+    Ok(Value::String(format!("写入 {} 字节", content.len())))
+}
+
 /// 工具执行时的交互模式。
 ///
 /// Foreground 保持现有审批弹窗语义；Background 永不发审批事件，
@@ -307,16 +324,13 @@ impl ToolRegistry {
                 ))
             }
             "fs_write" => {
-                let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
+                let path = resource_owned
                     .ok_or_else(|| VoloError::Other("fs_write 缺少必填参数 path".to_string()))?;
                 let content = args
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| VoloError::Other("fs_write 缺少必填参数 content".to_string()))?;
-                std::fs::write(Self::expand_tilde(path), content)?;
-                Ok(Value::String(format!("写入 {} 字节", content.len())))
+                write_opened_file(std::fs::File::create(path), content)
             }
             "shell_open" => {
                 let target = args.get("target").and_then(Value::as_str).ok_or_else(|| {
