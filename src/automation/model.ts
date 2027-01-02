@@ -1,3 +1,5 @@
+import { formatRunTime } from '../workflow/time.ts';
+
 export type PermissionPreflightStatus =
   | 'ready'
   | 'missing'
@@ -166,17 +168,7 @@ export function formatDailyTime(hour: number, minute: number): string {
 }
 
 export function formatAutomationNextRun(value?: string): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString(undefined, {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  return value ? formatRunTime(value) : '—';
 }
 
 export function automationTriggerLabel(record: WorkflowAutomation): string {
@@ -237,10 +229,5 @@ export function attemptLabel(
 }
 
 export function formatAttemptTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '时间未知';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  });
+  return formatRunTime(value, 'journal');
 }

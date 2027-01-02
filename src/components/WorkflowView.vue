@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, shallowRef } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useWorkflowLibrary, type SavedWorkflow } from '../workflow/library';
+import { formatRunTime } from '../workflow/time';
 import { useRunHistory } from '../workflow/history';
 import {
   DEFAULT_WORKFLOW_INPUT,
@@ -54,19 +55,6 @@ function errorText(value: unknown): string {
   } catch {
     return String(value);
   }
-}
-
-function formatRunStartedAt(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString(undefined, {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
 }
 
 function openRunHistory() {
@@ -335,10 +323,10 @@ onMounted(() => {
               </div>
 
               <div class="run-meta">
-                <span>{{ formatRunStartedAt(run.startedAt) }}</span>
+                <span>{{ formatRunTime(run.startedAt) }}</span>
                 <span>{{ run.source === 'automation' ? '自动' : '手动' }}</span>
                 <span v-if="run.automationId">{{ run.automationId }}</span>
-                <span v-if="run.scheduledFor">计划 {{ formatRunStartedAt(run.scheduledFor) }}</span>
+                <span v-if="run.scheduledFor">计划 {{ formatRunTime(run.scheduledFor) }}</span>
                 <span v-if="run.retryAttempt !== undefined">retry #{{ run.retryAttempt }}</span>
                 <span>{{ run.steps.length }} steps</span>
                 <span :class="['run-status', run.status]">
