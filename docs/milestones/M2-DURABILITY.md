@@ -625,6 +625,15 @@ scans the history directory or starts a workflow. No new index or schema.
 Manual runs and legacy files remain in normal history, whose recent list
 is still capped at 100.
 
+In **工作流 → 最近运行**, the count is the number of rows shown, not
+the total on disk. Opening the tab loads a fresh list. Use **刷新** to
+pick up background runs; reselecting the active tab is a no-op. If a
+manual run settles in this editor while history is open, the list also
+refreshes. Leaving the tab drops the list and any queued refresh, not
+the run or its audit. A scan already in flight can finish but cannot
+populate a later visit. Opening the editor or running in **本次执行**
+alone should not invoke `workflow_list_runs`.
+
 Missing exact detail does **not** imply the attempt never ran. Pre-execution
 failures and failed audit writes can leave no file. Older files lack this
 binding. Even a single match by name, planned time and retry can be a

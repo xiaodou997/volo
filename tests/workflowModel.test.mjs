@@ -17,7 +17,29 @@ import {
   workflowStatusLabel,
 } from '../src/workflow/model.ts';
 
-test('overlapping history requests discard stale reads and coalesce a burst into one follow-up', async () => {
+test('history reads only on entry or visible refresh, never for hidden run completions', async () => {
+  const scope = effectScope();
+  let calls = 0;
+  const history = scope.run(() => useRunHistory(async () => [{ id: ++calls }], String));
+  assert.equal(history.historyOpen.value, false);
+  for (let i = 0; i < 3; i++) await history.refreshRunHistory();
+  assert.equal(calls, 0);
+
+  await history.openRunHistory();
+  await history.openRunHistory();
+  assert.deepEqual(history.runHistory.value, [{ id: 1 }]);
+  await history.refreshRunHistory();
+  assert.deepEqual(history.runHistory.value, [{ id: 2 }]);
+  history.closeRunHistory();
+  await history.refreshRunHistory();
+  assert.deepEqual(history.runHistory.value, []);
+  await history.openRunHistory();
+  assert.deepEqual(history.runHistory.value, [{ id: 3 }]);
+  scope.stop();
+  assert.deepEqual(history.runHistory.value, []);
+});
+
+function deferredHistory() {
   const scope = effectScope();
   const reads = [];
   const history = scope.run(() => useRunHistory(() => {
@@ -25,8 +47,56 @@ test('overlapping history requests discard stale reads and coalesce a burst into
     reads.push(read);
     return read.promise;
   }, String));
+  return { scope, reads, history };
+}
 
-  const done = history.refreshRunHistory();
+test('reselecting history does not queue a scan, and refresh failure clears the old count', async () => {
+  const { scope, reads, history } = deferredHistory();
+  const first = history.openRunHistory();
+  void history.openRunHistory();
+  reads[0].resolve([{ id: 'previous' }]);
+  await first;
+  assert.equal(reads.length, 1);
+  assert.equal(history.runHistory.value.length, 1);
+  const refresh = history.refreshRunHistory();
+  reads[1].reject('offline');
+  await refresh;
+  assert.equal(history.historyError.value, 'offline');
+  assert.deepEqual(history.runHistory.value, []);
+  history.closeRunHistory();
+  assert.equal(history.historyError.value, '');
+  scope.stop();
+});
+
+test('leaving history drops queued work and a quick return waits for one fresh read', async () => {
+  const { scope, reads, history } = deferredHistory();
+  const first = history.openRunHistory();
+  void history.refreshRunHistory();
+  history.closeRunHistory();
+  reads[0].resolve([{ id: 'hidden' }]);
+  await first;
+  assert.deepEqual(history.runHistory.value, []);
+  assert.equal(reads.length, 1);
+  assert.equal(history.historyBusy.value, false);
+
+  const second = history.openRunHistory();
+  history.closeRunHistory();
+  void history.openRunHistory();
+  void history.openRunHistory();
+  assert.equal(reads.length, 2);
+  reads[1].reject('from the previous visit');
+  await Promise.resolve();
+  assert.equal(reads.length, 3);
+  assert.equal(history.historyError.value, '');
+  reads[2].resolve([{ id: 'fresh' }]);
+  await second;
+  assert.deepEqual(history.runHistory.value, [{ id: 'fresh' }]);
+  scope.stop();
+});
+
+test('overlapping history requests discard stale reads and coalesce a burst into one follow-up', async () => {
+  const { scope, reads, history } = deferredHistory();
+  const done = history.openRunHistory();
   for (let i = 0; i < 10; i++) void history.refreshRunHistory();
   assert.equal(reads.length, 1);
   reads[0].resolve([{ status: 'completed' }]);
@@ -54,7 +124,7 @@ test('history can retry after a read error and stops refreshing when the editor 
     if (++calls === 1) throw 'unavailable';
     return [{ id: calls }];
   }, String));
-  await history.refreshRunHistory();
+  await history.openRunHistory();
   assert.equal(history.historyError.value, 'unavailable');
   assert.equal(history.historyBusy.value, false);
   await history.refreshRunHistory();
@@ -65,9 +135,11 @@ test('history can retry after a read error and stops refreshing when the editor 
   void history.refreshRunHistory();
   scope.stop();
   await pending;
+  await history.openRunHistory();
   await history.refreshRunHistory();
   assert.equal(calls, 3);
-  assert.deepEqual(history.runHistory.value, [{ id: 2 }]);
+  assert.equal(history.historyOpen.value, false);
+  assert.deepEqual(history.runHistory.value, []);
 });
 
 test('stopping between steps is not a workflow failure', () => {
