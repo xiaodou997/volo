@@ -595,7 +595,7 @@ onMounted(() => {
             <li>Medium / High / Critical 能力必须提前授予 Workflow <code>Always</code> 权限。</li>
             <li>内置 Tool、MCP Tool、AI Step 可后台执行。</li>
             <li>Plugin Tool 可通过 Headless Runtime 后台执行；clipboard.read、非交互整屏 screen.capture，以及 fs.read/readBinary/exists/list 已支持，并要求对应 Workflow 的精确资源 Always 授权；写文件和其他未接入的高风险宿主 API 仍会明确拒绝。</li>
-            <li>自动重试默认关闭。开启后，只重试明确失败且此前步骤均为内置只读操作的任务。重试不会跨过下次调度。</li>
+            <li>自动重试默认关闭。开启后，只重试明确失败且此前步骤均为内置只读操作的任务。重试不会跨过下次调度。重试时若发现已加载的工作流步骤或参数有变，将跳过本次重试。</li>
             <li>插件已提交通知或写入数据后报错，或 AI 返回空白、拒答、截断内容或工具调用时，不会自动重试。结果未知时请先核实再手动运行。</li>
             <li>在「查看记录」中可取消排队或请求停止后续步骤，不会撤回已完成的操作，也不影响下次调度。详情见「最近运行」。</li>
           </ul>

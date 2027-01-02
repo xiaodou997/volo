@@ -245,6 +245,42 @@ counter used to run at 12:15, 12:16 and 12:30. It now runs at 12:15 and
 retry. This does not roll back a partial run or guarantee that a failing
 tool had no effects of its own. Check prior effects before retrying by hand.
 
+### A retry must not silently switch workflows
+
+A plan revision only covers the schedule, not edits to the workflow file.
+A 12:15 failure could queue a 12:16 retry, then run a newly saved action
+under the old occurrence **and** again at its normal 12:30 deadline.
+
+For a retryable failure after loading a workflow, the pending row now
+carries a SHA-256 digest of the parsed steps, workflow ID, plan generation
+and original scheduled time. The loader streams the same in-memory
+definition into the digest that the worker will use. No extra file read,
+worker, or copy of the tool arguments or AI prompt is needed. The direct
+`sha2` dependency was already present in the lockfile. Plans without retries
+skip hashing. No new permissions are granted.
+
+- Compare **before** MCP setup, model calls or tools, even on the last
+  retry. A mismatch cancels just that attempt (查看记录 → 已跳过重试,
+  `workflowChanged: true`). No workflow ran, so there is no workflow run
+  record. A racing stop request does not change the reason. The next
+  normal occurrence still uses the latest definition.
+- The display name and file whitespace do not participate. Step order,
+  IDs, arguments and prompts do. This compares serialized parsed steps,
+  not semantic equivalence: even changing object key order can matter
+  if the JSON implementation preserves it. Restoring identical steps is
+  allowed. Edits after the worker loads its copy do not interrupt it.
+- A transient load error retains any earlier binding for the next retry.
+  A workflow never successfully loaded, or a retry imported from an old
+  store, has no known steps to compare. It keeps the existing first-load
+  behavior. **Cancel legacy pending retries before changing workflows**
+  if their old contents cannot be verified. Later eligible failures bind
+  the loaded steps. Changes to grants, model settings, tool implementations
+  or files read at run time are not changes to the workflow definition.
+
+Regression: run `cargo test --locked --lib retry_checks_the_loaded_steps`
+from src-tauri. The mixed process-exit fixture also checks that a retry's
+binding survives a restart but never leaks into a normal occurrence.
+
 ### Incomplete built-in file writes
 
 Opening an output for overwrite can truncate the old file before the
@@ -431,6 +467,14 @@ First rehearse with an offline copy and check both the journal and upcoming
 tasks before enabling a new scheduler. A new `stopped` audit record may
 not be readable in older versions.
 
+Schema v3 adds nullable `retry_digest` and a default-off `workflow_changed`
+flag in one migration transaction. v1/v2 schedulers reject v3. Existing
+rows remain unbound; never backfill them from today's workflow. Verify
+pending IDs, prior stop requests and the next regular deadlines on an
+offline copy. The comparison digest is cleared at admission or cancellation,
+not exposed by the editor or journal API. This is not secure erasure, a
+secret store, or tamper protection. Protect backups like the database.
+
 The journal keeps occurrence identity, definition, timing, stop requests
 and status, not workflow inputs/outputs or actual screen/clipboard content.
 An interrupted terminal write can leave a running row until the next
@@ -448,8 +492,8 @@ attempts arrive. A missing cursor is an error, not a silent page reset.
   selected. **仅当前任务** toggles that filter. History survives deletion;
   reusing an ID includes earlier definitions. The workflow ID on each row
   comes from the snapshot at enqueue time, not today's editable form.
-- Only IDs, planned and due times, attempt number, stop flag and status cross this
-  IPC boundary. The timestamps are shown in local time, not claimed actual
+- Only IDs, planned and due times, attempt number, stop and workflow-change
+  flags and status cross this IPC boundary. The timestamps are shown in local time, not claimed actual
   execution or notification delivery times. Legacy retries without a known
   original time show only the retry deadline. Before the first scan, an
   older definition's retry intent is visible only in the overview.
