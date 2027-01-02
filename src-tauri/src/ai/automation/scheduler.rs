@@ -19,7 +19,7 @@ use tokio::time::MissedTickBehavior;
 use crate::ai::workflow::commands::{
     history::WorkflowRunContext, load_saved_workflow, run_workflow_background,
 };
-use crate::ai::workflow::{Workflow, WorkflowExecution, WorkflowExecutionStatus};
+use crate::ai::workflow::{CheckedWorkflow, Workflow, WorkflowExecution, WorkflowExecutionStatus};
 use crate::error::VoloError;
 
 use super::dispatch::{blocking, Dispatcher, MAX_WORKERS};
@@ -145,6 +145,15 @@ impl PreparedWorkflow {
         })
     }
 
+    // Compare retry identity first. An edited retry is still a skipped
+    // retry; a broken definition cannot improve by replaying this occurrence.
+    fn for_run(&self) -> Result<CheckedWorkflow<'_>, AttemptOutcome> {
+        self.workflow.for_run().map_err(|error| {
+            tracing::warn!(workflow_id = %self.workflow.id, %error, "invalid workflow definition");
+            AttemptOutcome::FailedNoReplay
+        })
+    }
+
     fn bind(&self, outcome: AttemptOutcome) -> AttemptOutcome {
         match (outcome, self.digest) {
             (AttemptOutcome::Failed, Some(digest)) => AttemptOutcome::FailedOn(digest),
@@ -197,9 +206,13 @@ async fn execute_claim(app: AppHandle, claim: DueAutomation, gate: StopGate) -> 
         }
     };
 
+    let checked = match prepared.for_run() {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
     let gate = Arc::new(gate);
     let workflow = &prepared.workflow;
-    let run = run_workflow_background(app, workflow, None, run_context, || check_stop(&gate)).await;
+    let run = run_workflow_background(app, checked, None, run_context, || check_stop(&gate)).await;
     let outcome = match run {
         Ok(execution) => {
             let outcome = attempt_outcome(workflow, &execution);
@@ -421,6 +434,53 @@ mod tests {
             assert!(next.retry_attempt.is_none());
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn invalid_binding_fails_this_occurrence_without_retrying() {
+        use crate::ai::automation::{storage::list_attempts, AutomationRetryPolicy};
+
+        let dir = test_root();
+        let job = WorkflowAutomation {
+            id: "job".into(),
+            workflow_id: "wf".into(),
+            enabled: true,
+            trigger: AutomationTrigger::Interval { every_minutes: 15 },
+            retry_policy: Some(AutomationRetryPolicy {
+                max_retries: 2,
+                backoff_minutes: 1,
+            }),
+        };
+        save_automation(&dir, job, at(12, 0)).unwrap();
+        let definition = |body: &str| {
+            serde_json::from_value(json!({
+                "id":"wf", "name":"draft","steps":[
+                    {"id":"send","type":"tool","name":"mcp__demo__post"},
+                    {"id":"copy","type":"tool","name":"notification_show","args":{"body":body}}
+                ]
+            }))
+            .unwrap()
+        };
+        let now = at(12, 15);
+        scan_due(&dir, now, 4).unwrap();
+        let claim = start_next(&dir, || now).unwrap().unwrap();
+        let prepared = PreparedWorkflow::check(&claim, definition("${steps.copy}")).unwrap();
+        let Err(outcome) = prepared.for_run() else {
+            panic!("invalid workflow admitted")
+        };
+        assert_eq!(outcome, AttemptOutcome::FailedNoReplay);
+        assert!(finish_attempt(&dir, &claim, outcome, now)
+            .unwrap()
+            .is_none());
+        let page = serde_json::to_value(list_attempts(&dir, None, None, false).unwrap()).unwrap();
+        assert_eq!(page["items"][0]["status"], "failed");
+        assert_eq!(scan_due(&dir, at(12, 16), 4).unwrap(), 0);
+        scan_due(&dir, at(12, 30), 4).unwrap();
+        let next = start_next(&dir, || at(12, 30)).unwrap().unwrap();
+        assert!(next.retry_attempt.is_none());
+        let repaired = PreparedWorkflow::check(&next, definition("${steps.send}")).unwrap();
+        assert!(repaired.for_run().is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

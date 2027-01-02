@@ -292,6 +292,29 @@ tool latency, UI performance, audit I/O or a device memory guarantee.
 The manual serialization controls showed mixed timings. No manual
 speedup is claimed.
 
+### Invalid references fail before the first step
+
+Only whole tool argument **values** are bindings. The checker and resolver
+share the same grammar: `${input}` is always available, `${previous}` needs
+a preceding step, and `${steps.id}` must name an earlier step (including
+an AI step). Object keys, embedded tokens, AI prompts and values returned
+by a binding aren't templates.
+
+Manual runs and scheduled attempts check the actual definition before
+MCP setup or any tool or AI call. A bad reference fails the occurrence
+without retry or a fabricated step history. The next regular occurrence
+can use a repaired definition. A changed, bound retry is still skipped
+before this check. The editor keeps broken drafts available for repair;
+users can pause existing schedules. Preflight, new grant requests and
+enabling a schedule report the step number without echoing arguments.
+
+Regression: in a synthetic three-step workflow, the second tool used an
+empty, missing, self or forward reference in a nested argument. Across
+manual and scheduled runs, all eight cases used to reach MCP preparation
+and issue the first mock notification. None now reach either. Eight valid
+controls still completed all three steps. This checks admission, not
+whether an OS notification is displayed or a remote tool succeeds.
+
 ### Known failure after completed steps
 
 A retry runs the workflow from step one, not from the failed step. The

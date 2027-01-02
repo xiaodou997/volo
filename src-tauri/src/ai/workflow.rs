@@ -6,6 +6,7 @@
 //! - 调度、重试由调用方负责
 //! - 具体 Tool / AI 执行通过 `WorkflowStepRunner` 注入，核心不依赖 ToolRegistry 或 LLM
 
+mod bindings;
 pub(crate) mod commands;
 mod tool_runner;
 pub use commands::workflow_run;
@@ -205,6 +206,21 @@ impl WorkflowExecution {
 
 /// 验证 Workflow 的最小结构约束。
 pub fn validate_workflow(workflow: &Workflow) -> Result<()> {
+    // Keep incomplete drafts readable and editable.
+    check_definition(workflow, false)
+}
+
+/// Proof for this exact immutable definition, checked before any tool setup.
+pub(crate) struct CheckedWorkflow<'a>(&'a Workflow);
+
+impl Workflow {
+    pub(crate) fn for_run(&self) -> Result<CheckedWorkflow<'_>> {
+        check_definition(self, true)?;
+        Ok(CheckedWorkflow(self))
+    }
+}
+
+fn check_definition(workflow: &Workflow, for_run: bool) -> Result<()> {
     if workflow.id.trim().is_empty() {
         return Err(VoloError::Other("workflow id 不能为空".to_string()));
     }
@@ -226,6 +242,11 @@ pub fn validate_workflow(workflow: &Workflow) -> Result<()> {
                 "workflow step id 不能包含首尾空白: {}",
                 id
             )));
+        }
+        if for_run {
+            if let WorkflowStep::Tool { args, .. } = step {
+                bindings::check(args, &ids, ids.len() + 1)?;
+            }
         }
         if !ids.insert(id) {
             return Err(VoloError::Other(format!("workflow step id 重复: {}", id)));
@@ -253,17 +274,14 @@ pub fn validate_workflow(workflow: &Workflow) -> Result<()> {
 
 /// 按定义顺序执行 Workflow；首个 step 失败后立即终止。
 ///
-/// 结构校验失败返回 `Err`；step 的运行时失败则返回 `Ok(WorkflowExecution)`，其中
+/// 结构或引用校验失败返回 `Err`；step 的运行时失败则返回 `Ok(WorkflowExecution)`，其中
 /// status=failed，并保留此前成功步骤以及失败步骤的信息，方便后续 UI 展示 timeline。
 pub async fn execute_workflow(
     workflow: &Workflow,
     input: Value,
     runner: &dyn WorkflowStepRunner,
 ) -> Result<WorkflowExecution> {
-    execute_steps(workflow, input, runner, OutputPolicy::Full, || {
-        std::future::ready(Ok(false))
-    })
-    .await
+    workflow.for_run()?.manual(input, runner).await
 }
 
 #[derive(Clone, Copy)]
@@ -272,35 +290,51 @@ enum OutputPolicy {
     AuditOnly,
 }
 
-/// Scheduled callers consume status, errors and retry evidence, not output payloads.
-/// Keep bindings available while executing, but release data before audit I/O.
+impl CheckedWorkflow<'_> {
+    async fn manual(
+        self,
+        input: Value,
+        runner: &dyn WorkflowStepRunner,
+    ) -> Result<WorkflowExecution> {
+        execute_steps(self, input, runner, OutputPolicy::Full, || {
+            std::future::ready(Ok(false))
+        })
+        .await
+    }
+
+    /// Scheduled callers need only status, errors and retry evidence.
+    async fn scheduled<F: Future<Output = Result<bool>>>(
+        self,
+        input: Value,
+        runner: &dyn WorkflowStepRunner,
+        should_stop: impl Fn() -> F,
+    ) -> Result<WorkflowExecution> {
+        execute_steps(self, input, runner, OutputPolicy::AuditOnly, should_stop).await
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn execute_scheduled_workflow<F: Future<Output = Result<bool>>>(
     workflow: &Workflow,
     input: Value,
     runner: &dyn WorkflowStepRunner,
     should_stop: impl Fn() -> F,
 ) -> Result<WorkflowExecution> {
-    execute_steps(
-        workflow,
-        input,
-        runner,
-        OutputPolicy::AuditOnly,
-        should_stop,
-    )
-    .await
+    workflow
+        .for_run()?
+        .scheduled(input, runner, should_stop)
+        .await
 }
 
 /// The last successful gate read admits exactly one step. Never abort an
 /// admitted call: its result, including an unknown effect, takes precedence.
 async fn execute_steps<F: Future<Output = Result<bool>>>(
-    workflow: &Workflow,
+    CheckedWorkflow(workflow): CheckedWorkflow<'_>,
     input: Value,
     runner: &dyn WorkflowStepRunner,
     outputs: OutputPolicy,
     should_stop: impl Fn() -> F,
 ) -> Result<WorkflowExecution> {
-    validate_workflow(workflow)?;
-
     let mut context = WorkflowContext::new(input);
     let mut steps = Vec::with_capacity(workflow.steps.len());
 
@@ -536,6 +570,60 @@ mod tests {
         assert_eq!(seen[1].completed_ids, vec!["first"]);
         assert_eq!(seen[2].previous, Some(Value::String("second".to_string())));
         assert_eq!(seen[2].completed_ids, vec!["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn invalid_references_never_admit_an_earlier_effect() {
+        for reference in [
+            "${steps.missing}",
+            "${steps.}",
+            "${steps.current}",
+            "${steps.later}",
+            "${previous}",
+        ] {
+            let first = reference == "${previous}";
+            let mut wf = workflow(&["notify", "current", "later"]);
+            if let WorkflowStep::Tool { name, .. } = &mut wf.steps[0] {
+                *name = "notification_show".into();
+            }
+            let index = if first { 0 } else { 1 };
+            if let WorkflowStep::Tool { args, .. } = &mut wf.steps[index] {
+                *args = json!({"nested":[{"body":reference, "secret":"private-content"}]});
+            }
+            validate_workflow(&wf).unwrap(); // Still editable.
+            let runner = RecordingRunner::new(None);
+            let manual = execute_workflow(&wf, Value::Null, &runner)
+                .await
+                .unwrap_err();
+            let scheduled = execute_scheduled_workflow(&wf, Value::Null, &runner, || {
+                std::future::ready(Ok(false))
+            })
+            .await
+            .unwrap_err();
+            assert!(runner.seen.lock().unwrap().is_empty());
+            assert_eq!(manual.to_string(), scheduled.to_string());
+            assert!(manual.to_string().contains(&format!("第 {} 步", index + 1)));
+            assert!(!manual.to_string().contains("private-content"));
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_checks_ignore_keys_prompts_literals_and_runtime_values() {
+        let wf: Workflow = serde_json::from_value(json!({
+            "id":"valid","name":"test","steps":[
+                {"id":"a.b","type":"ai","prompt":"${steps.absent}"},
+                {"id":"use","type":"tool","name":"test","args":{
+                    "${steps.absent}":["prefix ${steps.absent}", "${steps.a.b}", "${previous}", "${input}"]
+                }},
+                {"id":"again","type":"tool","name":"test","args":"${steps.a.b}"}
+            ]
+        })).unwrap();
+        let runner = RecordingRunner::new(None);
+        let run = execute_workflow(&wf, json!("${steps.absent}"), &runner)
+            .await
+            .unwrap();
+        assert_eq!(run.status, WorkflowExecutionStatus::Completed);
+        assert_eq!(runner.seen.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

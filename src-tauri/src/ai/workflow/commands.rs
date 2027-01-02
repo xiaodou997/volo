@@ -16,8 +16,8 @@ use crate::error::{Result, VoloError};
 use crate::plugin::manager::PluginState;
 
 use super::{
-    execute_scheduled_workflow, execute_workflow, validate_workflow, Workflow, WorkflowExecution,
-    WorkflowStep, WorkflowToolRunner,
+    validate_workflow, CheckedWorkflow, Workflow, WorkflowExecution, WorkflowStep,
+    WorkflowToolRunner,
 };
 
 #[path = "history.rs"]
@@ -190,7 +190,7 @@ pub async fn workflow_run(
     workflow: Workflow,
     input: Option<Value>,
 ) -> Result<WorkflowExecution> {
-    validate_workflow(&workflow)?;
+    let checked = workflow.for_run()?;
     let llm_backend = llm_config_for(&app, &workflow)?
         .map(|llm| OpenAiBackend::new(llm.base_url, llm.model, llm.api_key));
     let principal = workflow_principal(&workflow.id);
@@ -217,7 +217,7 @@ pub async fn workflow_run(
         || history::workflow_runs_dir(&app),
         &workflow,
         history::WorkflowRunContext::manual(),
-        execute_workflow(&workflow, input.unwrap_or(Value::Null), &runner),
+        checked.manual(input.unwrap_or(Value::Null), &runner),
     )
     .await
 }
@@ -228,12 +228,12 @@ pub async fn workflow_run(
 /// non-interactive background 模式，因此不会 emit 权限审批或 renderer plugin-tool-call。
 pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
     app: AppHandle,
-    workflow: &Workflow,
+    checked: CheckedWorkflow<'_>,
     input: Option<Value>,
     run_context: history::WorkflowRunContext,
     should_stop: impl Fn() -> F,
 ) -> Result<WorkflowExecution> {
-    validate_workflow(workflow)?;
+    let workflow = checked.0;
     let llm_backend = llm_config_for(&app, workflow)?
         .map(|llm| OpenAiBackend::for_automation(llm.base_url, llm.model, llm.api_key))
         .transpose()?;
@@ -259,7 +259,7 @@ pub(crate) async fn run_workflow_background<F: Future<Output = Result<bool>>>(
         || history::workflow_runs_dir(&app),
         workflow,
         run_context,
-        execute_scheduled_workflow(workflow, input.unwrap_or(Value::Null), &runner, should_stop),
+        checked.scheduled(input.unwrap_or(Value::Null), &runner, should_stop),
     )
     .await
 }
