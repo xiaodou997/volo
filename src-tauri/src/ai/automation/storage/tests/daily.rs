@@ -36,9 +36,11 @@ fn daily_moves_either_way_but_never_back_to_a_committed_date() {
         }),
         retry_state: None,
     };
-    r.resolve_deadline(&shanghai).unwrap();
+    r.resolve_deadline(&shanghai, &mut DailyGap::default())
+        .unwrap();
     assert_eq!(r.parsed_next_run().unwrap(), Some(later));
-    r.resolve_deadline(&tokyo).unwrap();
+    r.resolve_deadline(&tokyo, &mut DailyGap::default())
+        .unwrap();
     assert_eq!(r.parsed_next_run().unwrap(), Some(first));
 
     // Once Tokyo's January 2 run was staged, Shanghai's January 2
@@ -48,7 +50,8 @@ fn daily_moves_either_way_but_never_back_to_a_committed_date() {
         date: day.succ_opt().unwrap(),
         after: first,
     });
-    r.resolve_deadline(&shanghai).unwrap();
+    r.resolve_deadline(&shanghai, &mut DailyGap::default())
+        .unwrap();
     assert_eq!(
         r.parsed_next_run().unwrap(),
         Some(later + Duration::days(1))
@@ -63,7 +66,7 @@ fn daily_moves_either_way_but_never_back_to_a_committed_date() {
         .unwrap()
         .with_timezone(&Utc);
     r.daily_slot.as_mut().unwrap().after = previous;
-    r.resolve_deadline(&east).unwrap();
+    r.resolve_deadline(&east, &mut DailyGap::default()).unwrap();
     assert_eq!(
         r.parsed_next_run().unwrap(),
         Some(previous + Duration::days(1))
