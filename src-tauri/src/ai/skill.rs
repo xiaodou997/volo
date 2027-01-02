@@ -7,6 +7,7 @@
 //! 经 skill_load 工具加载正文，避免无关指令污染上下文。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -35,7 +36,7 @@ pub fn skills_dir(app: &AppHandle) -> Result<PathBuf> {
 }
 
 /// 解析 SKILL.md：frontmatter + 正文，返回 (meta, body)
-fn parse_skill_md(content: &str) -> Result<(SkillMeta, String)> {
+fn parse_skill_md(content: &str) -> Result<(SkillMeta, &str)> {
     let content = content.trim_start_matches('\u{feff}');
     let rest = content
         .strip_prefix("---")
@@ -44,7 +45,7 @@ fn parse_skill_md(content: &str) -> Result<(SkillMeta, String)> {
         VoloError::Other("SKILL.md frontmatter 未闭合（缺少 --- 结尾）".to_string())
     })?;
     let front = &rest[..end];
-    let body = rest[end + 4..].trim_start().to_string();
+    let body = rest[end + 4..].trim_start();
 
     let mut name = String::new();
     let mut description = String::new();
@@ -80,10 +81,14 @@ fn parse_skill_md(content: &str) -> Result<(SkillMeta, String)> {
     ))
 }
 
-/// 读取单个技能目录（dir/SKILL.md），无效则返回 None
-fn read_skill(dir: &Path) -> Option<(SkillMeta, String)> {
-    let content = fs::read_to_string(dir.join("SKILL.md")).ok()?;
-    match parse_skill_md(&content) {
+/// 一次扫描只复用一个缓冲区；仍校验整个文件的 UTF-8，正文仅在命中时复制。
+fn read_skill<'a>(dir: &Path, content: &'a mut String) -> Option<(SkillMeta, &'a str)> {
+    content.clear();
+    fs::File::open(dir.join("SKILL.md"))
+        .ok()?
+        .read_to_string(content)
+        .ok()?;
+    match parse_skill_md(content) {
         Ok(parsed) => Some(parsed),
         Err(e) => {
             tracing::warn!("skip invalid skill {:?}: {}", dir, e);
@@ -92,14 +97,20 @@ fn read_skill(dir: &Path) -> Option<(SkillMeta, String)> {
     }
 }
 
+fn read_skill_meta(dir: &Path) -> Option<SkillMeta> {
+    read_skill(dir, &mut String::new()).map(|(meta, _)| meta)
+}
+
 /// 扫描技能目录下的全部技能（按 name 排序；坏目录跳过）
 pub fn scan_skills(dir: &Path) -> Vec<SkillMeta> {
     let mut metas = Vec::new();
+    let mut content = String::new();
     if dir.is_dir() {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    if let Some((meta, _)) = read_skill(&entry.path()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some((meta, _)) = read_skill(&path, &mut content) {
                         metas.push(meta);
                     }
                 }
@@ -112,15 +123,16 @@ pub fn scan_skills(dir: &Path) -> Vec<SkillMeta> {
 
 /// 按 name 加载技能正文（skill_load 工具用）。逐个扫描匹配，天然防目录穿越
 pub fn load_skill_body(dir: &Path, name: &str) -> Result<String> {
+    let mut content = String::new();
     if dir.is_dir() {
         for entry in fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
-            if let Some((meta, body)) = read_skill(&path) {
+            if let Some((meta, body)) = read_skill(&path, &mut content) {
                 if meta.name == name {
-                    return Ok(body);
+                    return Ok(body.to_owned());
                 }
             }
         }
@@ -130,7 +142,7 @@ pub fn load_skill_body(dir: &Path, name: &str) -> Result<String> {
 
 /// 安装：校验源目录含合法 SKILL.md 后，按 frontmatter name 拷贝进技能目录（同名覆盖）
 fn install_from_dir(skills_dir: &Path, source: &Path) -> Result<SkillMeta> {
-    let (meta, _) = read_skill(source).ok_or_else(|| {
+    let meta = read_skill_meta(source).ok_or_else(|| {
         VoloError::Other(format!("SKILL.md not found or invalid in {:?}", source))
     })?;
     let target = skills_dir.join(&meta.name);
@@ -149,7 +161,7 @@ fn remove_skill(skills_dir: &Path, name: &str) -> Result<()> {
             if !path.is_dir() {
                 continue;
             }
-            if let Some((meta, _)) = read_skill(&path) {
+            if let Some(meta) = read_skill_meta(&path) {
                 if meta.name == name {
                     fs::remove_dir_all(&path)?;
                     return Ok(());
@@ -184,8 +196,8 @@ fn should_reseed_skill(target: &Path, bundled_version: &str) -> bool {
     if !target.exists() {
         return true;
     }
-    match read_skill(target) {
-        Some((installed, _)) => installed.version != bundled_version,
+    match read_skill_meta(target) {
+        Some(installed) => installed.version != bundled_version,
         None => true,
     }
 }
@@ -204,7 +216,7 @@ fn seed_from_dir(source: &Path, skills_dir: &Path) {
         if !path.is_dir() {
             continue;
         }
-        let Some((meta, _)) = read_skill(&path) else {
+        let Some(meta) = read_skill_meta(&path) else {
             continue;
         };
         let target = skills_dir.join(&meta.name);
@@ -344,6 +356,33 @@ mod tests {
         assert!(load_skill_body(&dir, "not-exist").is_err());
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scanning_skips_invalid_utf8_and_does_not_reuse_a_previous_body() {
+        let dir = temp_skills_dir("utf8");
+        write_skill(&dir, "first", VALID);
+        write_skill(&dir, "short", "\u{feff}---\r\nname: empty\r\n---\r\n");
+        let bad = dir.join("broken");
+        fs::create_dir(&bad).unwrap();
+        let mut bytes = b"---\nname: invalid-tail\n---\n".to_vec();
+        bytes.resize(70_000, b'x');
+        bytes.push(0xff);
+        fs::write(bad.join("SKILL.md"), bytes).unwrap();
+
+        let mut buf = String::new();
+        assert!(read_skill(&dir.join("first"), &mut buf).is_some());
+        assert!(read_skill(&bad, &mut buf).is_none());
+        let (meta, body) = read_skill(&dir.join("short"), &mut buf).unwrap();
+        assert_eq!(meta.name, "empty");
+        assert_eq!(body, "");
+        let names: Vec<_> = scan_skills(&dir).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["empty", "weekly-report"]);
+        assert!(matches!(
+            load_skill_body(&dir, "invalid-tail"),
+            Err(VoloError::NotFound(_))
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
