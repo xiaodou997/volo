@@ -19,6 +19,9 @@ use super::{
 use crate::error::{Result, VoloError};
 
 const SCHEMA_VERSION: i32 = 3;
+// The v3 definitions are durable, but no scheduler may use them yet.
+// Older builds reject this version instead of dispatching mid-import.
+const ARCHIVING_V3: i32 = -3;
 // Trusted schema literals, shared by the v1 CHECK and the journal query.
 // A new status requires a schema migration for existing databases too.
 const ATTEMPT_STATES: [&str; 6] = [
@@ -210,14 +213,19 @@ fn open_store(dir: &Path) -> Result<Connection> {
     ensure_dir(dir)?;
     let mut db = Connection::open(dir.join("automations.sqlite3"))?;
     db.busy_timeout(StdDuration::from_secs(3))?;
-    // A single immediate transaction protects both concurrent migration and
-    // the schema marker. Original JSON files are never deleted or rewritten.
-    let version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == SCHEMA_VERSION {
-        return Ok(db);
+    let mut version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    while version != SCHEMA_VERSION {
+        version = migrate_step(&mut db, dir)?;
     }
+    Ok(db)
+}
+
+// Recheck under the writer lock: a concurrent opener can finish either
+// transaction. A fresh install without JSON and v1/v2 upgrades take one.
+fn migrate_step(db: &mut Connection, dir: &Path) -> Result<i32> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut next = SCHEMA_VERSION;
     if version == 0 {
         tx.execute_batch(&format!(
             "
@@ -236,7 +244,15 @@ fn open_store(dir: &Path) -> Result<Connection> {
         ",
             ATTEMPT_STATES.join("','")
         ))?;
-        import_legacy(&tx, dir)?;
+        let records = legacy_records(dir, false)?;
+        if !records.is_empty() {
+            // Commit the exact plan set before the first rename. An archive
+            // alone cannot tell a crash from loss of the live database.
+            for (record, _) in records.values() {
+                put_record(&tx, record, &uuid::Uuid::new_v4().to_string())?;
+            }
+            next = ARCHIVING_V3;
+        }
     }
     if matches!(version, 0 | 1) {
         // Additive: existing attempts read as not requested. No history
@@ -252,30 +268,37 @@ fn open_store(dir: &Path) -> Result<Connection> {
             "ALTER TABLE attempts ADD COLUMN retry_digest BLOB;
              ALTER TABLE attempts ADD COLUMN workflow_changed INTEGER NOT NULL DEFAULT 0",
         )?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if version == ARCHIVING_V3 {
+        archive_staged_plans(&tx, dir)?;
     } else if version != SCHEMA_VERSION {
         return Err(VoloError::Other(format!(
             "unsupported automation schema version {version}"
         )));
     }
+    if version != next {
+        tx.pragma_update(None, "user_version", next)?;
+    }
     tx.commit()?;
-    Ok(db)
+    Ok(next)
 }
 
-// Legacy files move into a non-scanned backup directory before commit, so
-// a downgraded application cannot accidentally dispatch stale definitions.
-// Interruption between moves and commit is recoverable: import both locations,
-// reject duplicates, and commit only after all original bytes are archived.
-fn import_legacy(db: &Connection, dir: &Path) -> Result<()> {
+type LegacyRecords = std::collections::BTreeMap<String, (AutomationRecord, PathBuf)>;
+
+fn legacy_records(dir: &Path, resuming: bool) -> Result<LegacyRecords> {
     let archive = dir.join("legacy-v1");
     ensure_dir(&archive)?;
-    let mut records = std::collections::BTreeMap::new();
-    for source in [dir, archive.as_path()] {
+    let mut records = LegacyRecords::new();
+    for source in [archive.as_path(), dir] {
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
+            }
+            if !resuming && source == archive {
+                return Err(VoloError::Other(
+                    "有旧计划归档，但调度数据库缺失或未初始化。已阻止自动导入，请退出 Volo 并核对完整备份。".into(),
+                ));
             }
             if !entry.file_type()?.is_file() {
                 return Err(VoloError::Other(format!(
@@ -303,9 +326,28 @@ fn import_legacy(db: &Connection, dir: &Path) -> Result<()> {
             }
         }
     }
-    // Validate the entire set before moving anything.
-    for (record, path) in records.into_values() {
-        let target = archive.join(automation_file_name(&record.automation.id)?);
+    Ok(records)
+}
+
+fn archive_staged_plans(db: &Connection, dir: &Path) -> Result<()> {
+    let records = legacy_records(dir, true)?;
+    let count: usize = db.query_row("SELECT count(*) FROM automations", [], |r| r.get(0))?;
+    let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM attempts)", [], |r| r.get(0))?;
+    if used || count == 0 || count != records.len() {
+        return Err(VoloError::Other("迁移中的计划不完整，请核对备份。".into()));
+    }
+    // A mix of root and archived files is safe only for this staged set.
+    // Never replace the durable rows or their generations with file data.
+    for (id, (record, _)) in &records {
+        if read_record(db, id)?.is_none_or(|(stored, _)| &stored != record) {
+            return Err(VoloError::Other(
+                "迁移中的计划内容已变更，请核对备份。".into(),
+            ));
+        }
+    }
+    let archive = dir.join("legacy-v1");
+    for (id, (_, path)) in records {
+        let target = archive.join(automation_file_name(&id)?);
         if path != target {
             if target.exists() {
                 return Err(VoloError::Other(
@@ -314,7 +356,6 @@ fn import_legacy(db: &Connection, dir: &Path) -> Result<()> {
             }
             fs::rename(&path, &target)?;
         }
-        put_record(db, &record, &uuid::Uuid::new_v4().to_string())?;
     }
     // Preserve rename durability before committing the DB on Unix.
     #[cfg(unix)]
@@ -1168,6 +1209,7 @@ pub(crate) fn finish_attempt(
 #[cfg(test)]
 mod tests {
     mod daily;
+    mod migration;
 
     use super::*;
     use crate::ai::automation::AutomationRetryPolicy;
@@ -1977,21 +2019,6 @@ mod tests {
         delete_automation(&dir, "job").unwrap();
         assert!(!begin_attempt(&dir, &new).unwrap());
         assert!(claim_due_automations(&dir, at(12, 33)).unwrap().is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn migration_resumes_after_partial_archive_move() {
-        let dir = test_dir();
-        let a = legacy_record(&dir, "a");
-        legacy_record(&dir, "b");
-        let archive = dir.join("legacy-v1");
-        fs::create_dir(&archive).unwrap();
-        let target = archive.join(a.file_name().unwrap());
-        let bytes = fs::read(&a).unwrap();
-        fs::rename(&a, &target).unwrap(); // simulate interruption before DB commit
-        assert_eq!(list_automations(&dir).unwrap().len(), 2);
-        assert_eq!(fs::read(target).unwrap(), bytes);
-        assert!(!dir.join(automation_file_name("b").unwrap()).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
