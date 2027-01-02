@@ -1,10 +1,14 @@
 import { computed, onScopeDispose, ref, shallowRef } from 'vue';
 import type { WorkflowDefinition } from './model';
 
+export interface SavedWorkflow extends WorkflowDefinition {
+  revision: string;
+}
+
 interface LibraryStore {
-  list(): Promise<WorkflowDefinition[]>;
-  save(workflow: WorkflowDefinition): Promise<WorkflowDefinition>;
-  remove(id: string): Promise<string>;
+  list(): Promise<SavedWorkflow[]>;
+  save(workflow: WorkflowDefinition, expectedRevision: string | null): Promise<SavedWorkflow>;
+  remove(id: string, expectedRevision: string): Promise<string>;
 }
 
 // Back unmounts the editor, not the desktop command. Share only the in-flight
@@ -26,7 +30,7 @@ function compareText(a: string, b: string): number {
   return offset - b.length;
 }
 
-function upsert(rows: WorkflowDefinition[], saved: WorkflowDefinition) {
+function upsert(rows: SavedWorkflow[], saved: SavedWorkflow) {
   const next = rows.filter(item => item.id !== saved.id);
   const name = saved.name.toLowerCase();
   const index = next.findIndex(item =>
@@ -40,11 +44,15 @@ export function useWorkflowLibrary(
   store: LibraryStore,
   errorText: (error: unknown) => string,
 ) {
-  const savedWorkflows = shallowRef<WorkflowDefinition[]>([]);
-  const selectedWorkflowId = ref('');
-  const selected = computed(() =>
-    savedWorkflows.value.find(item => item.id === selectedWorkflowId.value),
-  );
+  const savedWorkflows = shallowRef<SavedWorkflow[]>([]);
+  // Only explicit selection and write acknowledgements may advance the
+  // draft's base. Refreshing the list must never adopt another writer's edit.
+  const selected = shallowRef<SavedWorkflow>();
+  const stale = computed(() => {
+    const base = selected.value;
+    return !!base && !savedWorkflows.value.some(w => w.id === base.id && w.revision === base.revision);
+  });
+  const selectedWorkflowId = computed(() => stale.value ? '' : selected.value?.id ?? '');
   const reading = ref(false);
   const storageBusy = computed(() => pending.value !== null);
   const storageStatus = ref('');
@@ -74,7 +82,7 @@ export function useWorkflowLibrary(
           const snapshot = await store.list();
           if (disposed || before !== revision) continue;
           savedWorkflows.value = snapshot;
-          if (!selected.value) selectedWorkflowId.value = '';
+          if (stale.value) storageStatus.value = '';
         } catch (error) {
           if (disposed || before !== revision) continue;
           listError.value = errorText(error) || '无法读取工作流列表';
@@ -105,11 +113,30 @@ export function useWorkflowLibrary(
     }
   }
 
+  function loadDefinition(id: string): WorkflowDefinition | undefined {
+    if (disposed || storageBusy.value) return;
+    const item = savedWorkflows.value.find(w => w.id === id);
+    if (!item) return;
+    if (!item.revision) {
+      storageError.value = '未取得版本信息，请刷新列表';
+      return;
+    }
+    selected.value = item;
+    storageError.value = '';
+    storageStatus.value = '已加载 ' + item.name;
+    // The revision is not part of the editable or executable definition.
+    return { id: item.id, name: item.name, steps: item.steps };
+  }
+
   function saveDefinition(workflow: WorkflowDefinition) {
     return write(async () => {
-      const previous = selectedWorkflowId.value;
-      const saved = await store.save(workflow);
-      if (!saved || saved.id !== workflow.id || saved.name !== workflow.name ||
+      const base = selected.value;
+      const updating = base?.id === workflow.id;
+      if (updating && stale.value) throw new Error('原工作流已变更或删除，请重新选择或改用新编号另存。');
+      const expected = updating ? base.revision : null;
+      const saved = await store.save(workflow, expected);
+      if (!saved || typeof saved.revision !== 'string' || !saved.revision || saved.revision === expected ||
+          saved.id !== workflow.id || saved.name !== workflow.name ||
           !Array.isArray(saved.steps) || saved.steps.length !== workflow.steps.length ||
           !saved.steps.length || saved.steps.some((step, i) =>
             !step || step.id !== workflow.steps[i].id || step.type !== workflow.steps[i].type)) {
@@ -117,27 +144,30 @@ export function useWorkflowLibrary(
       }
       if (disposed) return;
       savedWorkflows.value = upsert(savedWorkflows.value, saved);
-      selectedWorkflowId.value = saved.id;
-      storageStatus.value = previous && previous !== saved.id
+      selected.value = saved;
+      storageStatus.value = base && !updating
         ? '已另存为 ' + saved.name
         : '已保存 ' + saved.name;
     });
   }
 
-  function deleteDefinition(workflow: WorkflowDefinition) {
+  function deleteDefinition(workflow: SavedWorkflow) {
     return write(async () => {
-      if (await store.remove(workflow.id) !== workflow.id) {
+      if (workflow !== selected.value || stale.value || !workflow.revision) {
+        throw new Error('工作流已变更，请重新选择后再删除。');
+      }
+      if (await store.remove(workflow.id, workflow.revision) !== workflow.id) {
         throw new Error('删除回执不匹配，请刷新列表核对');
       }
       if (disposed) return;
       savedWorkflows.value = savedWorkflows.value.filter(item => item.id !== workflow.id);
-      selectedWorkflowId.value = '';
+      selected.value = undefined;
       storageStatus.value = '已删除 ' + workflow.name + '，编辑区内容已保留';
     });
   }
 
   return {
     savedWorkflows, selectedWorkflowId, selected, reading, storageBusy, storageStatus,
-    storageError, listError, refreshWorkflows, saveDefinition, deleteDefinition,
+    storageError, listError, refreshWorkflows, loadDefinition, stale, saveDefinition, deleteDefinition,
   };
 }

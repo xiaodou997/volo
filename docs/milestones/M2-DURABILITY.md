@@ -245,6 +245,34 @@ counter used to run at 12:15, 12:16 and 12:30. It now runs at 12:15 and
 retry. This does not roll back a partial run or guarantee that a failing
 tool had no effects of its own. Check prior effects before retrying by hand.
 
+### Workflow edits across windows
+
+Changing a workflow ID in the editor saves a **new** definition; it cannot
+replace another task's workflow. To update a saved ID, explicitly load it.
+A refresh updates the list, not the draft or its base revision. If another
+window saves or deletes that ID, keep the draft, refresh and choose the
+new version (confirm before discarding edits), or save under a free ID.
+A failed or lost acknowledgement does not authorize a blind second write.
+
+- The desktop list and save receipts include an opaque revision. Save
+  without an expected revision is create-only; update and delete compare
+  against the original read. No revision comes from the JSON editor.
+- Volo writers lock one stable file in the workflows directory during
+  lookup, comparison and same-directory replacement or deletion. They do
+  not lock the replaceable JSON inode. Keep the lock file in place. This
+  is a cooperative protocol, not protection against unrelated programs
+  modifying files concurrently. Readers still work without taking the lock.
+- Revisions cover the exact bytes, including a fresh `_voloWriteId` on
+  each save. This distinguishes identical Volo replacements, even after
+  deletion. Reading legacy files does not rewrite them. Restoring identical
+  bytes externally cannot be distinguished. The extra field is ignored by
+  execution and retry comparisons. Neither permissions nor schedule IDs
+  change. Stop old clients before upgrading; they don't check revisions.
+- In two windows load A, change A in one, then try to save and delete from
+  the other, also after refreshing. Verify the newer definition survives.
+  Try changing A's ID to an existing B and to an unused C. Only the latter
+  should create a copy. No workflow needs to run during these checks.
+
 ### A retry must not silently switch workflows
 
 A plan revision only covers the schedule, not edits to the workflow file.

@@ -189,7 +189,7 @@ test('an automation blocked from replay explains why without hiding the failing 
 });
 
 const definition = (id, name = id) => ({
-  id, name, steps: [{ id: 'read', type: 'tool', name: 'clipboard_read' }],
+  id, name, revision: 'r-' + name, steps: [{ id: 'read', type: 'tool', name: 'clipboard_read' }],
 });
 
 function editor(store) {
@@ -211,16 +211,16 @@ test('save uses the returned definition, reorders replacements and keeps read fa
     remove: async id => id,
   });
   await view.refreshWorkflows();
-  view.selectedWorkflowId.value = 'a';
+  view.loadDefinition('b');
   assert.ok(await view.saveDefinition({ ...definition('b', 'ALPHA'), editorOnly: true }));
   assert.equal(view.selected.value, canonical);
   assert.deepEqual(view.savedWorkflows.value.map(w => w.id), ['a', 'b', 'c']);
-  assert.match(view.storageStatus.value, /另存为 ALPHA/);
+  assert.match(view.storageStatus.value, /已保存 ALPHA/);
   assert.equal(reads, 1);
   await view.refreshWorkflows();
   assert.equal(view.listError.value, 'unavailable');
   assert.equal(view.selected.value, canonical);
-  assert.match(view.storageStatus.value, /另存为 ALPHA/);
+  assert.match(view.storageStatus.value, /已保存 ALPHA/);
   assert.ok(await view.deleteDefinition(canonical));
   assert.equal(view.selectedWorkflowId.value, '');
   assert.deepEqual(view.savedWorkflows.value.map(w => w.id), ['a', 'c']);
@@ -253,14 +253,14 @@ test('an overlapping snapshot or read error cannot undo an acknowledgement', asy
 
 test('missing or mismatched receipts never mutate the list or claim success', async () => {
   const a = definition('a');
-  for (const response of [null, definition('other'), { ...a, steps: [] }]) {
+  for (const response of [null, definition('other'), { ...a, steps: [] }, { ...a, revision: undefined }, a]) {
     const view = editor({
       list: async () => [a],
       save: async () => response,
       remove: async () => response?.id === 'a' ? 'a ' : response?.id,
     });
     await view.refreshWorkflows();
-    view.selectedWorkflowId.value = 'a';
+    view.loadDefinition('a');
     for (const operation of [view.saveDefinition, view.deleteDefinition]) {
       assert.equal(await operation(a), false);
       assert.equal(view.selected.value, a);
@@ -293,6 +293,7 @@ test('Back and reopen joins one pending write, never replaying or selecting in t
     };
     const first = editor(store);
     await first.refreshWorkflows();
+    first.loadDefinition('a');
     const writing = action.endsWith('save') ? first.saveDefinition(b) : first.deleteDefinition(a);
     first.close();
     const second = editor(store);
@@ -312,4 +313,61 @@ test('Back and reopen joins one pending write, never replaying or selecting in t
     assert.equal(writes, 1);
     second.close();
   }
+});
+
+test('refresh cannot retarget the draft or deletion, save-as is create-only', async () => {
+  for (const replacement of [[], [definition('a', 'Other')], [{ ...definition('a'), revision: 'new' }]]) {
+    const original = definition('a');
+    let rows = [original];
+    const writes = [];
+    const view = editor({
+      list: async () => rows,
+      save: async (workflow, expected) => {
+        writes.push([workflow.id, expected]);
+        return { ...workflow, revision: 'saved-' + writes.length };
+      },
+      remove: async () => assert.fail('stale delete must not be sent'),
+    });
+    await view.refreshWorkflows();
+    const draft = view.loadDefinition('a');
+    assert.equal('revision' in draft, false);
+    rows = replacement;
+    await view.refreshWorkflows();
+    assert.equal(view.selected.value, original);
+    assert.equal(view.selectedWorkflowId.value, '');
+    assert.equal(view.stale.value, true);
+    assert.equal(await view.saveDefinition(draft), false);
+    assert.equal(await view.deleteDefinition(original), false);
+    assert.deepEqual(writes, []);
+    assert.ok(await view.saveDefinition({ ...draft, id: 'copy' }));
+    assert.match(view.storageStatus.value, /另存为/);
+    assert.ok(await view.saveDefinition({ ...draft, id: 'copy', name: 'Updated' }));
+    assert.deepEqual(writes, [['copy', null], ['copy', 'saved-1']]);
+    view.close();
+  }
+});
+
+test('only the explicitly loaded revision can update or delete an existing ID', async () => {
+  const initial = definition('a');
+  const other = definition('b');
+  const requests = [];
+  const view = editor({
+    list: async () => [initial, other],
+    save: async (item, expected) => {
+      requests.push([item.id, expected]);
+      if (!expected) throw '编号已存在';
+      return { ...item, revision: 'next' };
+    },
+    remove: async (id, expected) => { requests.push([id, expected]); return id; },
+  });
+  await view.refreshWorkflows();
+  assert.equal(await view.saveDefinition(initial), false);
+  const draft = view.loadDefinition('a');
+  assert.equal(await view.saveDefinition(other), false);
+  assert.equal(view.selected.value, initial);
+  assert.ok(await view.saveDefinition({ ...draft, name: 'New', revision: 'ignored' }));
+  assert.equal(await view.deleteDefinition(initial), false);
+  assert.ok(await view.deleteDefinition(view.selected.value));
+  assert.deepEqual(requests, [['a', null], ['b', null], ['a', initial.revision], ['a', 'next']]);
+  view.close();
 });

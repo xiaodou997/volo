@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { useWorkflowLibrary } from '../workflow/library';
+import { useWorkflowLibrary, type SavedWorkflow } from '../workflow/library';
 import { useRunHistory } from '../workflow/history';
 import {
   DEFAULT_WORKFLOW_INPUT,
@@ -27,11 +27,11 @@ const inputText = ref(DEFAULT_WORKFLOW_INPUT);
 const running = ref(false);
 const {
   savedWorkflows, selectedWorkflowId, selected, reading, storageBusy, storageStatus,
-  storageError, listError, refreshWorkflows, saveDefinition, deleteDefinition,
+  storageError, listError, refreshWorkflows, loadDefinition, stale, saveDefinition, deleteDefinition,
 } = useWorkflowLibrary({
-  list: () => invoke<WorkflowDefinition[]>('workflow_list'),
-  save: workflow => invoke<WorkflowDefinition>('workflow_save', { workflow }),
-  remove: workflowId => invoke<string>('workflow_delete', { workflowId }),
+  list: () => invoke<SavedWorkflow[]>('workflow_list'),
+  save: (workflow, expectedRevision) => invoke<SavedWorkflow>('workflow_save', { workflow, expectedRevision }),
+  remove: (workflowId, expectedRevision) => invoke<string>('workflow_delete', { workflowId, expectedRevision }),
 }, errorText);
 const savedOptions = computed(() => toWorkflowOptions(savedWorkflows.value));
 const snapshotText = ref<string | null>(null);
@@ -74,16 +74,20 @@ function openRunHistory() {
   void refreshRunHistory();
 }
 
-function loadSelectedWorkflow() {
-  const workflow = selected.value;
+function loadSelectedWorkflow(event: Event) {
+  const control = event.target as HTMLSelectElement;
+  const id = control.value;
+  control.value = selectedWorkflowId.value;
+  if (!id) return;
+  if (workflowText.value !== (snapshotText.value ?? DEFAULT_WORKFLOW_TEXT) &&
+      !window.confirm('加载所选工作流将替换编辑区未保存的内容，继续吗？')) return;
+  const workflow = loadDefinition(id);
   if (!workflow) return;
   workflowText.value = JSON.stringify(workflow, null, 2);
   snapshotText.value = workflowText.value;
   execution.value = null;
   lastWorkflow.value = null;
   error.value = '';
-  storageError.value = '';
-  storageStatus.value = '已加载 ' + workflow.name;
 }
 
 async function saveWorkflowDefinition() {
@@ -157,14 +161,14 @@ onMounted(() => {
       <section class="editor-pane">
         <div class="library-bar">
           <select
-            v-model="selectedWorkflowId"
+            :value="selectedWorkflowId"
             class="workflow-select"
             :disabled="storageBusy"
             :title="selected ? selected.name + ' · ' + selected.id : undefined"
             aria-label="已保存 Workflow"
             @change="loadSelectedWorkflow"
           >
-            <option value="">已保存 Workflow</option>
+            <option value="" disabled>已保存 Workflow</option>
             <option
               v-for="workflow in savedOptions"
               :key="workflow.id"
@@ -196,6 +200,9 @@ onMounted(() => {
           {{ storageStatus }}<span v-if="snapshotText !== null && workflowText !== snapshotText">，后续修改尚未保存</span>
         </div>
         <div v-if="storageError" class="library-error" role="alert">{{ storageError }}</div>
+        <div v-else-if="stale" class="library-error" role="alert">
+          原工作流已变更或删除，草稿已保留。请重新选择，或改用新编号另存。
+        </div>
         <div v-if="listError" class="library-error" role="alert">列表未更新：{{ listError }}</div>
 
         <div class="pane-title workflow-title">
