@@ -245,6 +245,24 @@ counter used to run at 12:15, 12:16 and 12:30. It now runs at 12:15 and
 retry. This does not roll back a partial run or guarantee that a failing
 tool had no effects of its own. Check prior effects before retrying by hand.
 
+### Incomplete built-in file writes
+
+Opening an output for overwrite can truncate the old file before the
+first byte is written. If `fs_write` opens the file and then writing
+fails, the final contents are **indeterminate**. Check the destination
+before trying again. The workflow stops, the scheduler does not replay
+the occurrence and the Agent does not automatically continue the batch.
+An open error still follows the existing failure policy. The next normal
+occurrence can still overwrite the file; disable the plan before that
+deadline if you need to preserve a manual repair.
+
+This is a retry guard, not atomic replacement, rollback or a guarantee
+that successful writes survive a power loss. From `src-tauri`, run
+`cargo test --locked --lib partial_file_write`. The fixture checks the
+SQLite retry decision with a failed open, a writer accepting zero bytes,
+a writer stopping mid-character and a successful write. Only the failed
+open should admit the 12:16 retry. All cases admit the regular 12:30 run.
+
 ### Failures inside a headless plugin step
 
 A plugin can submit a notification and then throw **in the same step**.
