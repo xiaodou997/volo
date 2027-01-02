@@ -99,6 +99,36 @@ profile, verify that a time-zone change is visible on refresh and after
 restart; compare the original scheduled instants in history. Do not use
 workflows with real effects for this check.
 
+#### Transition boundaries and scan cost
+
+At the end of a clock rollback, a time-zone lookup can still offer the
+expired offset for the first minute **after** the repeated range. On
+`40ec84d`, a 02:00 plan on 2027-11-07 in Los Angeles ran at 01:00 PST
+(09:00 UTC instead of 10:00 UTC). On Lord Howe Island, 2027-04-04,
+it ran at 01:30 instead of 02:00. For ambiguous results, convert each
+candidate back through the device zone and discard any that do not
+match the requested wall minute. Genuine repeated times still use the
+earliest valid candidate after the plan's own lower bound.
+
+Spring gaps are different: a batch remembers at most one observed range
+of missing minutes, not a UTC answer. Recheck the requested minute,
+the far edge and the first valid minute. Each plan keeps its own
+three-hour limit and date boundary. The range expires with the SELECT.
+The scanner still validates every definition, including disabled and
+future rows, before writing anything. Only actionable rows survive the
+read, including missing deadlines and legacy retries. The overview still
+returns every plan. No schema, interval, or queue-order change.
+
+Run the `ai::automation::` tests including `end_of_fold`, `shared_gap`
+and `scan_validates_discarded_rows`. For a process-level comparison,
+use separate test processes and disposable stores, never a user's clock
+or active workflows. Check 01:59, 02:00 and 02:01 on the above dates
+against actual admissions, not only displayed deadlines. Also test
+Los Angeles on 2027-03-14: both 02:01 and 02:30 should move to 03:00.
+For scans, compare idle plans sharing the missing minute with a normal
+day and with staggered minutes. These timings measure reading, resolving
+and filtering definitions, not workflow execution or UI latency.
+
 ### Missing MCP stdio replies
 
 An MCP server can perform an operation and never reply. The original

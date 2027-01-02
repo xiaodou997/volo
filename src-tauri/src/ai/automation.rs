@@ -134,48 +134,90 @@ fn interval_seconds(every_minutes: u32) -> Result<i64> {
     Ok(i64::from(every_minutes) * 60)
 }
 
-/// 将某个本地日期上的 daily 时间解析为 UTC occurrence。
-///
-/// DST 策略：
-/// - 不存在的本地时间（春季跳时）向后寻找第一个有效分钟，最多 3 小时；
-/// - 重复的本地时间（秋季回拨）取严格晚于 after 的最早 occurrence；
-/// - 调度推进会通过 earliest_date 保证同一个本地日期最多执行一次。
+// One batch, one time zone. Remember only minutes actually observed
+// missing, never a selected instant: each slot has its own lower bound.
+#[derive(Default)]
+struct DailyGap {
+    missing: Option<std::ops::Range<NaiveDateTime>>,
+}
+
+impl DailyGap {
+    fn first_valid<T>(
+        &mut self,
+        base: NaiveDateTime,
+        mut lookup: impl FnMut(&NaiveDateTime) -> LocalResult<T>,
+    ) -> Result<LocalResult<T>> {
+        let minute = Duration::minutes(1);
+        let mut start = base;
+        let mut probe = base;
+        while probe.date() == base.date()
+            && probe - base <= Duration::minutes(DAILY_DST_SEARCH_MINUTES)
+        {
+            let result = lookup(&probe);
+            if !matches!(result, LocalResult::None) {
+                if probe > base {
+                    self.missing = Some(start..probe);
+                }
+                return Ok(result);
+            }
+            // Always probe the requested minute. Recheck the far edge in
+            // case the gap shortened and resolve the endpoint afresh.
+            if let Some(gap) = self.missing.as_ref().filter(|gap| gap.contains(&probe)) {
+                if matches!(lookup(&(gap.end - minute)), LocalResult::None) {
+                    start = start.min(gap.start);
+                    probe = gap.end;
+                    continue;
+                }
+                self.missing = None;
+            }
+            probe = probe
+                .checked_add_signed(minute)
+                .ok_or_else(|| VoloError::Other("automation daily time overflow".to_string()))?;
+        }
+        Ok(LocalResult::None)
+    }
+}
+
+/// DST: advance within this date to the first valid minute. For a fold
+/// take the earliest instant strictly after this particular slot's bound.
 fn resolve_daily_occurrence<Tz: TimeZone>(
     timezone: &Tz,
     date: NaiveDate,
     hour: u32,
     minute: u32,
     after: DateTime<Utc>,
+    gap: &mut DailyGap,
 ) -> Result<Option<DateTime<Utc>>> {
     let base = date
         .and_hms_opt(hour, minute, 0)
         .ok_or_else(|| VoloError::Other("automation daily 时间无效".to_string()))?;
 
-    for offset in 0..=DAILY_DST_SEARCH_MINUTES {
-        let probe: NaiveDateTime = base
-            .checked_add_signed(Duration::minutes(offset))
-            .ok_or_else(|| VoloError::Other("automation daily time overflow".to_string()))?;
-
-        if probe.date() != date {
-            break;
+    match gap.first_valid(base, |probe| timezone.from_local_datetime(probe))? {
+        LocalResult::Single(value) => {
+            let candidate = value.with_timezone(&Utc);
+            Ok((candidate > after).then_some(candidate))
         }
-        match timezone.from_local_datetime(&probe) {
-            LocalResult::Single(value) => {
-                let candidate = value.with_timezone(&Utc);
-                return Ok((candidate > after).then_some(candidate));
-            }
-            LocalResult::Ambiguous(first, second) => {
-                let mut candidates = [first.with_timezone(&Utc), second.with_timezone(&Utc)];
-                candidates.sort();
-                return Ok(candidates.into_iter().find(|candidate| *candidate > after));
-            }
-            LocalResult::None => {}
-        }
+        LocalResult::Ambiguous(first, second) => Ok(choose_fold(timezone, first, second, after)),
+        LocalResult::None => Ok(None),
     }
+}
 
-    // A zone can skip a civil date altogether. Don't materialize a
-    // different day's slot or block unrelated definitions in this scan.
-    Ok(None)
+// At the *end* of a repeated hour some local-time implementations
+// also offer the expired offset for the first unambiguous minute. That
+// instant maps back to 01:00 rather than the requested 02:00 in Los
+// Angeles. Check both candidates against the zone, not their own offsets.
+fn choose_fold<Tz: TimeZone>(
+    zone: &Tz,
+    first: DateTime<Tz>,
+    second: DateTime<Tz>,
+    after: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let wall = first.naive_local();
+    let mut candidates = [first.with_timezone(&Utc), second.with_timezone(&Utc)];
+    candidates.sort();
+    candidates
+        .into_iter()
+        .find(|t| *t > after && t.with_timezone(zone).naive_local() == wall)
 }
 
 fn next_daily_run_in_timezone<Tz: TimeZone>(
@@ -195,7 +237,14 @@ fn next_daily_run_in_timezone<Tz: TimeZone>(
     let date = earliest_date
         .filter(|date| *date > after_local_date)
         .unwrap_or(after_local_date);
-    daily_from_date(timezone, date, hour, minute, after)
+    daily_from_date(
+        timezone,
+        date,
+        hour,
+        minute,
+        after,
+        &mut DailyGap::default(),
+    )
 }
 
 // A persisted slot already has its calendar floor. Start there instead
@@ -206,10 +255,12 @@ fn daily_from_date<Tz: TimeZone>(
     hour: u32,
     minute: u32,
     after: DateTime<Utc>,
+    gap: &mut DailyGap,
 ) -> Result<DateTime<Utc>> {
     // 正常情况下最多检查今天/明天；保留 8 天上限用于异常时区边界，避免无限循环。
     for _ in 0..8 {
-        if let Some(candidate) = resolve_daily_occurrence(timezone, date, hour, minute, after)? {
+        if let Some(candidate) = resolve_daily_occurrence(timezone, date, hour, minute, after, gap)?
+        {
             return Ok(candidate);
         }
         date = date
@@ -441,6 +492,108 @@ mod tests {
             advance_next_run(&interval(15), at(12, 15), at(12, 15)).unwrap(),
             at(12, 30)
         );
+    }
+
+    #[test]
+    fn end_of_fold_rejects_the_offset_that_maps_to_an_earlier_wall_time() {
+        for (offset, shift) in [(-480, 60), (630, 30)] {
+            let standard = FixedOffset::east_opt(offset * 60).unwrap();
+            let previous = FixedOffset::east_opt((offset + shift) * 60).unwrap();
+            let wall = at(2, 0).naive_utc();
+            let real = standard.from_local_datetime(&wall).unwrap();
+            let stale = previous.from_local_datetime(&wall).unwrap();
+            let before = stale.with_timezone(&Utc) - Duration::minutes(1);
+            for (a, b) in [(real, stale), (stale, real)] {
+                assert_eq!(
+                    choose_fold(&standard, a, b, before),
+                    Some(real.with_timezone(&Utc))
+                );
+                assert_eq!(choose_fold(&standard, a, b, real.with_timezone(&Utc)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_gap_skips_only_proven_missing_minutes_and_rechecks_the_fold() {
+        let mut gap = DailyGap::default();
+        let start = at(2, 0).naive_utc();
+        let end = at(3, 0).naive_utc();
+        for offset in [15, 30, 0, 59, 1] {
+            let mut visits = 0;
+            let result = gap
+                .first_valid(start + Duration::minutes(offset), |t| {
+                    visits += 1;
+                    if *t < end {
+                        LocalResult::None
+                    } else {
+                        LocalResult::Ambiguous(*t, *t + Duration::hours(1))
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                result,
+                LocalResult::Ambiguous(end, end + Duration::hours(1))
+            );
+            if matches!(offset, 30 | 59 | 1) {
+                assert!(visits <= 3, "repeated minute walk: {visits}");
+            }
+        }
+        // Neither the terminal instant nor an obsolete gap is authoritative.
+        let shorter = at(2, 30).naive_utc();
+        let result = gap
+            .first_valid(start, |t| {
+                if *t < shorter {
+                    LocalResult::None
+                } else {
+                    LocalResult::Single(*t)
+                }
+            })
+            .unwrap();
+        assert_eq!(result, LocalResult::Single(shorter));
+        assert_eq!(
+            gap.first_valid(start, |t| LocalResult::Single(*t)).unwrap(),
+            LocalResult::Single(start)
+        );
+    }
+
+    #[test]
+    fn shared_gap_honors_the_callers_own_limit_date_and_valid_islands() {
+        let mut gap = DailyGap::default();
+        let end = at(5, 0).naive_utc();
+        let lookup = |t: &NaiveDateTime| {
+            if *t < end {
+                LocalResult::None
+            } else {
+                LocalResult::Single(*t)
+            }
+        };
+        assert_eq!(
+            gap.first_valid(at(2, 0).naive_utc(), lookup).unwrap(),
+            LocalResult::Single(end)
+        );
+        assert_eq!(
+            gap.first_valid(at(1, 59).naive_utc(), lookup).unwrap(),
+            LocalResult::None
+        );
+        let island = at(1, 50).naive_utc();
+        let result = gap
+            .first_valid(at(1, 45).naive_utc(), |t| {
+                if *t == island {
+                    LocalResult::Single(*t)
+                } else {
+                    lookup(t)
+                }
+            })
+            .unwrap();
+        assert_eq!(result, LocalResult::Single(island));
+        let late = at(23, 59).naive_utc();
+        let result = gap
+            .first_valid(late, |t| {
+                assert_eq!(t.date(), late.date());
+                LocalResult::<NaiveDateTime>::None
+            })
+            .unwrap();
+        assert_eq!(result, LocalResult::None);
     }
 
     #[test]

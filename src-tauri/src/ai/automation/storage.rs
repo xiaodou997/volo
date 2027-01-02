@@ -14,11 +14,10 @@ use tauri::{AppHandle, Manager};
 
 use super::{
     advance_next_run, daily_from_date, initial_next_run, is_due, validate_automation,
-    AutomationTrigger, WorkflowAutomation,
+    AutomationTrigger, DailyGap, WorkflowAutomation,
 };
 use crate::error::{Result, VoloError};
 
-const MAX_PERSISTED_AUTOMATION_ID_BYTES: usize = 128;
 const SCHEMA_VERSION: i32 = 3;
 // Trusted schema literals, shared by the v1 CHECK and the journal query.
 // A new status requires a schema migration for existing databases too.
@@ -99,17 +98,22 @@ impl AutomationRecord {
     // admission and retry creation) resolve the same slot on read, without
     // rewriting a plan on each tick. An old UTC-only record keeps its first
     // deadline: neither its original civil date nor its lower bound is known.
-    fn resolve_deadline<Tz: TimeZone>(&mut self, zone: &Tz) -> Result<()> {
+    fn resolve_deadline<Tz: TimeZone>(
+        &mut self,
+        zone: &Tz,
+        gap: &mut DailyGap,
+    ) -> Result<Option<DateTime<Utc>>> {
         let cached = self.parsed_next_run()?;
         if let (Some(slot), AutomationTrigger::Daily { hour, minute }) =
             (self.daily_slot, &self.automation.trigger)
         {
-            let next = daily_from_date(zone, slot.date, *hour, *minute, slot.after)?;
+            let next = daily_from_date(zone, slot.date, *hour, *minute, slot.after, gap)?;
             if cached != Some(next) {
                 self.next_run_at = Some(format_time(next));
             }
+            return Ok(Some(next));
         }
-        Ok(())
+        Ok(cached)
     }
 
     pub fn parsed_next_run(&self) -> Result<Option<DateTime<Utc>>> {
@@ -153,7 +157,7 @@ pub fn automations_dir(app: &AppHandle) -> Result<PathBuf> {
 }
 
 fn automation_file_name(automation_id: &str) -> Result<String> {
-    if automation_id.len() > MAX_PERSISTED_AUTOMATION_ID_BYTES {
+    if automation_id.len() > super::MAX_AUTOMATION_ID_LEN {
         return Err(VoloError::Other("automation id exceeds 128 bytes".into()));
     }
     Ok(format!(
@@ -173,17 +177,23 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 }
 
 fn parse_record(content: &str) -> Result<AutomationRecord> {
+    Ok(parse_for_batch(content, &mut DailyGap::default())?.0)
+}
+
+fn parse_for_batch(
+    content: &str,
+    gap: &mut DailyGap,
+) -> Result<(AutomationRecord, Option<DateTime<Utc>>)> {
     let mut record: AutomationRecord = serde_json::from_str(content)?;
     validate_automation(&record.automation)?;
-    automation_file_name(&record.automation.id)?;
-    record.resolve_deadline(&Local)?;
+    let next = record.resolve_deadline(&Local, gap)?;
     if let Some(retry) = &record.retry_state {
         retry.parsed_retry_at()?;
         if let Some(original) = &retry.original_scheduled_for {
             parse_time(original)?;
         }
     }
-    Ok(record)
+    Ok((record, next))
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {
@@ -340,13 +350,22 @@ fn put_record(db: &Connection, record: &AutomationRecord, generation: &str) -> R
     Ok(())
 }
 
-fn all_records(db: &Connection) -> Result<Vec<(AutomationRecord, String)>> {
+// Validate every row in ID order, but only keep what this reader needs.
+// Finish the SELECT before the scheduler modifies the same table.
+fn collect_records<T>(
+    db: &Connection,
+    select: impl Fn(AutomationRecord, &str, Option<DateTime<Utc>>) -> Option<T>,
+) -> Result<Vec<T>> {
     let mut stmt = db.prepare("SELECT record,generation FROM automations ORDER BY id")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut rows = stmt.query([])?;
+    let mut gap = DailyGap::default();
     let mut out = Vec::new();
-    for row in rows {
-        let (record, generation) = row?;
-        out.push((parse_record(&record)?, generation));
+    while let Some(row) = rows.next()? {
+        let text = |i: usize| row.get_ref(i)?.as_str().map_err(rusqlite::Error::from);
+        let (record, next) = parse_for_batch(text(0)?, &mut gap)?;
+        if let Some(item) = select(record, text(1)?, next) {
+            out.push(item);
+        }
     }
     Ok(out)
 }
@@ -412,7 +431,6 @@ pub(super) fn save_if_unchanged(
     now: DateTime<Utc>,
 ) -> Result<EditorRecord> {
     validate_automation(&automation)?;
-    automation_file_name(&automation.id)?;
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = read_record(&tx, &automation.id)?;
@@ -493,9 +511,14 @@ fn pending_retry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRetrySta
 pub(super) fn list_for_editor(dir: &Path) -> Result<Vec<EditorRecord>> {
     let mut db = open_store(dir)?;
     let tx = db.transaction()?;
-    let mut records = all_records(&tx)?;
+    let mut records = collect_records(&tx, |record, generation, _| {
+        Some(EditorRecord {
+            record,
+            revision: generation.to_owned(),
+        })
+    })?;
     // One snapshot. Walk just the pending queue via attempts_ready, not
-    // the entire history or one lookup per definition. all_records orders
+    // the entire history or one lookup per definition. collect_records orders
     // by id with SQLite's default binary collation.
     {
         let mut stmt = tx.prepare(
@@ -505,20 +528,17 @@ pub(super) fn list_for_editor(dir: &Path) -> Result<Vec<EditorRecord>> {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(3)?;
-            let Ok(i) = records.binary_search_by(|(r, _)| r.automation.id.cmp(&id)) else {
+            let Ok(i) = records.binary_search_by(|r| r.record.automation.id.cmp(&id)) else {
                 continue;
             };
-            let (record, generation) = &mut records[i];
-            if row.get::<_, String>(4)? == *generation {
-                record.retry_state = Some(pending_retry(row)?);
+            let entry = &mut records[i];
+            if row.get::<_, String>(4)? == entry.revision {
+                entry.record.retry_state = Some(pending_retry(row)?);
             }
         }
     }
     tx.commit()?;
-    Ok(records
-        .into_iter()
-        .map(|(record, revision)| EditorRecord { record, revision })
-        .collect())
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -797,17 +817,13 @@ fn enqueue(
 pub(super) fn scan_due(dir: &Path, now: DateTime<Utc>, capacity: usize) -> Result<usize> {
     let mut db = open_store(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (mut record, generation) in all_records(&tx)? {
-        if !record.automation.enabled {
-            continue;
-        }
-        let next_run = record.parsed_next_run()?;
-        // Already staged rows are counted below, independently of the
-        // definition's next deadline. No per-job SQL lookup is needed when
-        // neither a new regular occurrence nor a retry can be staged.
-        if next_run.is_some_and(|t| !is_due(t, now)) && record.retry_state.is_none() {
-            continue;
-        }
+    // Already staged attempts count towards demand below. Keep missing
+    // deadlines and legacy retry intents even when no regular work is due.
+    let due = collect_records(&tx, |record, generation, next| {
+        let actionable = next.is_none_or(|t| is_due(t, now)) || record.retry_state.is_some();
+        (record.automation.enabled && actionable).then(|| (record, generation.to_owned(), next))
+    })?;
+    for (mut record, generation, next_run) in due {
         // A retry cannot outlive its window just because a previous scan
         // staged it. Cancel it in the same transaction as its replacement.
         // A normal pending occurrence and any running attempt keep priority.
@@ -1742,6 +1758,36 @@ mod tests {
         );
         assert!(list_automations(&dir).unwrap()[0].retry_state.is_none());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_validates_discarded_rows_before_staging_any_work() {
+        let dir = test_dir();
+        let id = "时".repeat(42) + "ab"; // 128 bytes, not characters
+        save_automation(&dir, automation("a", 15, true), at(12, 0)).unwrap();
+        save_automation(&dir, automation(&id, 60, true), at(12, 0)).unwrap();
+        assert!(
+            save_automation(&dir, automation(&format!("{id}c"), 60, false), at(12, 0)).is_err()
+        );
+        let db = open_store(&dir).unwrap();
+        let (mut row, generation) = read_record(&db, &id).unwrap().unwrap();
+        row.automation.enabled = false;
+        row.next_run_at = Some("broken".into());
+        put_record(&db, &row, &generation).unwrap();
+        assert!(scan_due(&dir, at(12, 15), 4).is_err());
+        assert!(list_for_editor(&dir).is_err());
+        assert!(pending(&db, at(12, 15), 4).unwrap().is_empty());
+        row.next_run_at = None;
+        row.automation.enabled = true;
+        put_record(&db, &row, &generation).unwrap();
+        assert_eq!(scan_due(&dir, at(12, 15), 4).unwrap(), 1);
+        assert_eq!(pending(&db, at(12, 15), 4).unwrap()[0].automation.id, "a");
+        let rows = list_for_editor(&dir).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].revision, generation);
+        assert_eq!(rows[1].record.parsed_next_run().unwrap(), Some(at(13, 15)));
+        drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
 
