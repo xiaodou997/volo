@@ -37,12 +37,14 @@ const {
 const savedOptions = computed(() => toWorkflowOptions(savedWorkflows.value));
 const snapshotText = ref<string | null>(null);
 const error = ref('');
-const resultMode = ref<'current' | 'history'>('current');
 
 // 完整定义、execution 和 history 都按整体值替换，不需要 Vue 深层代理。
 const execution = shallowRef<WorkflowExecution | null>(null);
 const lastWorkflow = shallowRef<WorkflowDefinition | null>(null);
-const { runHistory, historyBusy, historyError, refreshRunHistory } = useRunHistory(
+const {
+  historyOpen, runHistory, historyBusy, historyError,
+  openRunHistory, closeRunHistory, refreshRunHistory,
+} = useRunHistory(
   () => invoke<WorkflowRunRecord[]>('workflow_list_runs', { workflowId: null }),
   errorText,
 );
@@ -55,11 +57,6 @@ function errorText(value: unknown): string {
   } catch {
     return String(value);
   }
-}
-
-function openRunHistory() {
-  resultMode.value = 'history';
-  void refreshRunHistory();
 }
 
 function loadSelectedWorkflow(event: Event) {
@@ -101,7 +98,7 @@ async function runWorkflow() {
 
   error.value = '';
   execution.value = null;
-  resultMode.value = 'current';
+  closeRunHistory();
 
   try {
     const workflow = parseWorkflowDefinition(workflowText.value);
@@ -117,6 +114,7 @@ async function runWorkflow() {
   } finally {
     if (running.value) {
       running.value = false;
+      // Only reads if the user opened history while the run was pending.
       void refreshRunHistory();
     }
   }
@@ -124,7 +122,6 @@ async function runWorkflow() {
 
 onMounted(() => {
   void refreshWorkflows();
-  void refreshRunHistory();
 });
 </script>
 
@@ -225,33 +222,46 @@ onMounted(() => {
 
       <section class="result-pane">
         <div class="result-header">
-          <div class="result-tabs" role="tablist" aria-label="Workflow 结果视图">
+          <div class="result-tabs" role="group" aria-label="Workflow 结果视图">
             <button
-              :class="['result-tab', { active: resultMode === 'current' }]"
-              @click="resultMode = 'current'"
+              :class="['result-tab', { active: !historyOpen }]"
+              :aria-pressed="!historyOpen"
+              @click="closeRunHistory"
             >
               本次执行
             </button>
             <button
-              :class="['result-tab', { active: resultMode === 'history' }]"
+              :class="['result-tab', { active: historyOpen }]"
+              :aria-pressed="historyOpen"
               @click="openRunHistory"
             >
               最近运行
-              <span v-if="runHistory.length" class="tab-count">{{ runHistory.length }}</span>
             </button>
           </div>
           <span
-            v-if="resultMode === 'current' && execution"
+            v-if="!historyOpen && execution"
             :class="['status-text', execution.status]"
           >
             {{ workflowStatusLabel(execution.status) }}
           </span>
-          <span v-else-if="resultMode === 'history'" class="audit-hint" role="status">
-            {{ historyBusy ? '正在更新…' : '仅审计元数据' }}
-          </span>
+          <div v-else-if="historyOpen" class="history-actions">
+            <span class="audit-hint" role="status">
+              <template v-if="historyBusy">正在更新…</template>
+              <template v-else-if="historyError">读取失败</template>
+              <template v-else>显示 {{ runHistory.length }} 条 · 仅审计元数据</template>
+            </span>
+            <button
+              class="secondary-btn history-refresh"
+              :disabled="historyBusy"
+              :aria-label="historyError ? '重试读取运行记录' : '刷新运行记录'"
+              @click="refreshRunHistory"
+            >
+              {{ historyError ? '重试' : '刷新' }}
+            </button>
+          </div>
         </div>
 
-        <template v-if="resultMode === 'current'">
+        <template v-if="!historyOpen">
           <div v-if="error" class="command-error">
             {{ error }}
           </div>
@@ -297,11 +307,8 @@ onMounted(() => {
         </template>
 
         <div v-else class="history-content" :aria-busy="historyBusy">
-          <div v-if="historyError" class="command-error history-error">
+          <div v-if="historyError" class="command-error history-error" role="alert">
             {{ historyError }}
-            <button class="inline-retry" :disabled="historyBusy" @click="refreshRunHistory">
-              重试
-            </button>
           </div>
 
           <div v-else-if="historyBusy && runHistory.length === 0" class="history-empty">
@@ -613,6 +620,7 @@ onMounted(() => {
 }
 
 .result-header {
+  flex-shrink: 0;
   flex-wrap: wrap;
   row-gap: 4px;
 }
@@ -641,12 +649,6 @@ onMounted(() => {
 .result-tab.active {
   color: var(--text-primary);
   background: var(--bg-primary);
-}
-
-.tab-count {
-  margin-left: 3px;
-  color: var(--text-tertiary);
-  font-size: 9px;
 }
 
 .status-text.completed,
@@ -837,19 +839,21 @@ onMounted(() => {
 }
 
 .history-error {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  overflow-wrap: anywhere;
 }
 
-.inline-retry {
-  border: 0;
-  color: inherit;
-  background: transparent;
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
+.history-actions {
+  display: flex;
+  flex: 1 1 174px;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+
+.history-refresh {
+  flex: none;
+  height: 28px;
+  padding-inline: 6px;
 }
 
 .history-empty {
